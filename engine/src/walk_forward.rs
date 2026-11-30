@@ -326,6 +326,7 @@ fn walk_forward_verdict(
     parameter_stability: &[ParameterStability],
     profitable_share_pct: f64,
     efficiency_ratio: Option<f64>,
+    end_of_data_trades_excluded: usize,
 ) -> Verdict {
     let is_stats: Vec<Stats> = windows
         .iter()
@@ -337,7 +338,8 @@ fn walk_forward_verdict(
         .collect();
     let mean_is = optimizer::mean_stats(&is_stats);
     let mean_oos = optimizer::mean_stats(&oos_stats);
-    let mut base = verdict::assess(&mean_is, &mean_oos);
+    let mut base =
+        verdict::assess_with_exclusions(&mean_is, &mean_oos, end_of_data_trades_excluded);
     let thin_window_count = windows
         .iter()
         .filter(|window| window.out_of_sample.too_few_trades_to_judge)
@@ -438,6 +440,7 @@ fn run_cancellable_with_hook(
     let mut starting_equity = INITIAL_EQUITY;
     let mut total_optimizer_evaluations = 0;
     let mut oos_trades = Vec::new();
+    let mut end_of_data_trades_excluded = 0;
 
     for (index, bounds) in boundaries.iter().enumerate() {
         if cancellation_requested(cancelled) {
@@ -472,6 +475,7 @@ fn run_cancellable_with_hook(
             Err(error) => return Err(error.into()),
         };
         total_optimizer_evaluations += optimized.trials;
+        end_of_data_trades_excluded += optimized.end_of_data_trades_excluded;
         let oos_result = crate::backtest::backtest_strategy_window(
             &optimized.strategy,
             candles,
@@ -480,14 +484,21 @@ fn run_cancellable_with_hook(
             bounds.oos_end,
             starting_equity,
         )?;
-        let oos_stats = stats::window_stats(
+        let (oos_stats, excluded_oos_trades) = stats::window_stats_excluding_end_of_data(
             &oos_result,
             candles,
             bounds.oos_start,
             bounds.oos_end,
             bars_per_year,
         )?;
-        oos_trades.extend(oos_result.trades.iter().cloned());
+        end_of_data_trades_excluded += excluded_oos_trades;
+        oos_trades.extend(
+            oos_result
+                .trades
+                .iter()
+                .filter(|trade| trade.reason != crate::backtest::ExitReason::EndOfData)
+                .cloned(),
+        );
         let ending_equity = *oos_result
             .equity_curve
             .get(bounds.oos_end - 1)
@@ -507,7 +518,7 @@ fn run_cancellable_with_hook(
                 equity,
             });
         }
-        let is_stats = optimized.stats;
+        let is_stats = optimized.verdict_stats;
         windows.push(WalkForwardWindow {
             window: index + 1,
             in_sample: segment_result(is_stats.clone(), candles, bounds.is_start, bounds.is_end),
@@ -573,6 +584,7 @@ fn run_cancellable_with_hook(
         &stability,
         profitable_oos_share_pct,
         efficiency_ratio,
+        end_of_data_trades_excluded,
     );
     let timestamped_equity: Vec<(i64, f64)> = equity_curve
         .iter()
@@ -957,6 +969,7 @@ mod tests {
             std::slice::from_ref(&stable),
             100.0,
             Some(1.0),
+            0,
         );
         assert_eq!(holds.grade, Grade::Holds);
 
@@ -968,6 +981,7 @@ mod tests {
             &[stable_parameter(true)],
             100.0,
             Some(1.0),
+            0,
         );
         assert_eq!(fragile.grade, Grade::Fragile);
 
@@ -980,6 +994,7 @@ mod tests {
             std::slice::from_ref(&stable),
             0.0,
             Some(-1.0),
+            0,
         );
         assert_eq!(fails.grade, Grade::Fails);
 
@@ -988,6 +1003,7 @@ mod tests {
             &[stable],
             100.0,
             Some(1.0),
+            0,
         );
         assert_eq!(thin.grade, Grade::NotEnoughData);
     }
@@ -999,6 +1015,21 @@ mod tests {
         let first = run(&request, &candles, &cfg(), 8_760.0).expect("first run");
         let second = run(&request, &candles, &cfg(), 8_760.0).expect("second run");
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn end_of_data_liquidations_are_not_walk_forward_verdict_trades() {
+        let mut request = request(WalkForwardMode::Anchored, 2, 20, 10);
+        request.strategy.exit = None;
+        request.params[0].values = Some(vec![90.0]);
+        let report = run(&request, &candles(60), &cfg(), 8_760.0).expect("walk-forward");
+
+        assert_eq!(report.verdict.end_of_data_trades_excluded, 4);
+        assert!(report
+            .windows
+            .iter()
+            .all(|window| window.out_of_sample.trade_count == 0));
+        assert_eq!(report.out_of_sample_stats.trades, 0);
     }
 
     #[test]

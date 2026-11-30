@@ -159,6 +159,7 @@ mod tests {
                 headline: format!("{symbol} verdict"),
                 reasons: vec![format!("{symbol} reason 1")],
                 oos_trades,
+                end_of_data_trades_excluded: 0,
             },
         }
     }

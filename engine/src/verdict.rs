@@ -34,6 +34,7 @@ pub struct Verdict {
     pub headline: String,
     pub reasons: Vec<String>,
     pub oos_trades: usize,
+    pub end_of_data_trades_excluded: usize,
 }
 
 fn profit_factor_text(pf: Option<f64>) -> String {
@@ -131,7 +132,16 @@ fn holds(oos: &Stats, in_sample: &Stats) -> bool {
     oos.expectancy_pct >= RETENTION_RATIO * in_sample.expectancy_pct
 }
 
+#[cfg(test)]
 pub fn assess(in_sample: &Stats, out_of_sample: &Stats) -> Verdict {
+    assess_with_exclusions(in_sample, out_of_sample, 0)
+}
+
+pub fn assess_with_exclusions(
+    in_sample: &Stats,
+    out_of_sample: &Stats,
+    end_of_data_trades_excluded: usize,
+) -> Verdict {
     let oos_trades = out_of_sample.trades;
     let mut reasons = vec![summary_reason(out_of_sample)];
     if let Some(noise) = noise_reason(out_of_sample) {
@@ -146,6 +156,7 @@ pub fn assess(in_sample: &Stats, out_of_sample: &Stats) -> Verdict {
             ),
             reasons,
             oos_trades,
+            end_of_data_trades_excluded,
         };
     }
     let no_edge = noise_headline(out_of_sample);
@@ -157,6 +168,7 @@ pub fn assess(in_sample: &Stats, out_of_sample: &Stats) -> Verdict {
                 .to_string(),
             reasons,
             oos_trades,
+            end_of_data_trades_excluded,
         };
     }
     if holds(out_of_sample, in_sample) {
@@ -167,6 +179,7 @@ pub fn assess(in_sample: &Stats, out_of_sample: &Stats) -> Verdict {
                     .to_string(),
             reasons,
             oos_trades,
+            end_of_data_trades_excluded,
         };
     }
     Verdict {
@@ -176,10 +189,15 @@ pub fn assess(in_sample: &Stats, out_of_sample: &Stats) -> Verdict {
             .to_string(),
         reasons,
         oos_trades,
+        end_of_data_trades_excluded,
     }
 }
 
-pub fn insufficient_split(candle_count: usize, split: f64) -> Verdict {
+pub fn insufficient_split(
+    candle_count: usize,
+    split: f64,
+    end_of_data_trades_excluded: usize,
+) -> Verdict {
     let pct = split * 100.0;
     Verdict {
         grade: Grade::NotEnoughData,
@@ -190,6 +208,7 @@ pub fn insufficient_split(candle_count: usize, split: f64) -> Verdict {
             "Only {candle_count} candles cannot be split at {pct:.1}% for out-of-sample testing."
         )],
         oos_trades: 0,
+        end_of_data_trades_excluded,
     }
 }
 
@@ -357,12 +376,21 @@ mod tests {
         assert!(json["headline"].is_string());
         assert!(json["reasons"].is_array());
         assert_eq!(json["oos_trades"], 5);
+        assert_eq!(json["end_of_data_trades_excluded"], 0);
         let holds = assess(
             &stats(200, 1.0, Some(2.0), 20.0, 20.0, 1.0),
             &stats(60, 0.8, Some(1.6), 8.0, 8.0, 1.0),
         );
         let json = serde_json::to_value(&holds).expect("serialize");
         assert_eq!(json["grade"], "holds");
+    }
+
+    #[test]
+    fn exclusions_are_reported_with_the_oos_sample_size() {
+        let verdict = assess_with_exclusions(&neutral_is(), &neutral_oos(29, 0.5, Some(1.5)), 2);
+        assert_eq!(verdict.grade, Grade::NotEnoughData);
+        assert_eq!(verdict.oos_trades, 29);
+        assert_eq!(verdict.end_of_data_trades_excluded, 2);
     }
 
     fn oos_with_noise(trades: usize, expectancy_pct: f64, expectancy_stdev_pct: f64) -> Stats {

@@ -102,6 +102,7 @@ export interface Verdict {
   headline: string;
   reasons: string[];
   oos_trades: number;
+  end_of_data_trades_excluded?: number;
 }
 
 export type ExitReason =

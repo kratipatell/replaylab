@@ -12,6 +12,13 @@ export default function VerdictCard({
   onUseLongRange: () => void;
 }) {
   const color = gradeColorVar(verdict.grade);
+  const excluded = verdict.end_of_data_trades_excluded ?? 0;
+  const exclusionNote = (
+    <p className="text-xs text-[var(--muted)]">
+      {excluded} end-of-data {excluded === 1 ? "liquidation" : "liquidations"} excluded
+      from verdict statistics.
+    </p>
+  );
   if (verdict.grade === "not_enough_data") {
     return (
       <section
@@ -25,6 +32,7 @@ export default function VerdictCard({
         {verdict.reasons.length > 0 && (
           <p className="text-sm text-[var(--muted)]">{verdict.reasons[0]}</p>
         )}
+        {exclusionNote}
         <p className="text-sm">Try a longer date range or a shorter timeframe.</p>
         <button
           type="button"
@@ -45,6 +53,7 @@ export default function VerdictCard({
         {gradeLabel(verdict.grade)}
       </p>
       <p className="text-sm font-medium">{verdict.headline}</p>
+      {exclusionNote}
       <ul className="flex list-disc flex-col gap-1 pl-5 text-sm text-[var(--muted)]">
         {verdict.reasons.map((reason) => (
           <li key={reason}>{reason}</li>

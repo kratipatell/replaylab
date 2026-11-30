@@ -784,7 +784,8 @@ pub(crate) fn mean_stats(all: &[Stats]) -> Stats {
 pub(crate) struct WindowOptimization {
     pub strategy: Strategy,
     pub params: BTreeMap<String, f64>,
-    pub stats: Stats,
+    pub verdict_stats: Stats,
+    pub end_of_data_trades_excluded: usize,
     pub score: f64,
     pub trials: usize,
 }
@@ -792,7 +793,8 @@ pub(crate) struct WindowOptimization {
 struct WindowCandidate {
     strategy: Strategy,
     params: BTreeMap<String, f64>,
-    stats: Stats,
+    verdict_stats: Stats,
+    end_of_data_trades_excluded: usize,
     score: f64,
 }
 
@@ -875,6 +877,21 @@ pub(crate) fn optimize_window_cancellable_with_hook(
                 &strategy, candles, cfg, is_start, is_end, 1.0,
             )?;
             let stats = stats::window_stats(&result, candles, is_start, is_end, bars_per_year)?;
+            let end_of_data_trades_excluded = result
+                .trades
+                .iter()
+                .filter(|trade| {
+                    trade.reason == crate::backtest::ExitReason::EndOfData
+                        && trade.entry_idx >= is_start
+                        && trade.entry_idx < is_end
+                })
+                .count();
+            let mut verdict_result = result;
+            verdict_result
+                .trades
+                .retain(|trade| trade.reason != crate::backtest::ExitReason::EndOfData);
+            let verdict_stats =
+                stats::window_stats(&verdict_result, candles, is_start, is_end, bars_per_year)?;
             let params = param_names
                 .iter()
                 .cloned()
@@ -884,7 +901,8 @@ pub(crate) fn optimize_window_cancellable_with_hook(
                 strategy,
                 params,
                 score: objective.score(&stats),
-                stats,
+                verdict_stats,
+                end_of_data_trades_excluded,
             })
         })
         .collect();
@@ -904,7 +922,8 @@ pub(crate) fn optimize_window_cancellable_with_hook(
     Ok(WindowOptimization {
         strategy: best.strategy,
         params: best.params,
-        stats: best.stats,
+        verdict_stats: best.verdict_stats,
+        end_of_data_trades_excluded: best.end_of_data_trades_excluded,
         score: best.score,
         trials: combos.len(),
     })

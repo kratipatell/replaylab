@@ -258,6 +258,37 @@ pub fn window_stats(
     split_stats(&prefix, &candles[..end], start, bars_per_year).map(|(_, oos)| oos)
 }
 
+pub fn window_stats_excluding_end_of_data(
+    result: &BacktestResult,
+    candles: &[Candle],
+    start: usize,
+    end: usize,
+    bars_per_year: f64,
+) -> Result<(Stats, usize), StatsError> {
+    let excluded = result
+        .trades
+        .iter()
+        .filter(|trade| {
+            trade.reason == crate::backtest::ExitReason::EndOfData
+                && trade.entry_idx >= start
+                && trade.entry_idx < end
+        })
+        .count();
+    let filtered = BacktestResult {
+        trades: result
+            .trades
+            .iter()
+            .filter(|trade| trade.reason != crate::backtest::ExitReason::EndOfData)
+            .cloned()
+            .collect(),
+        equity_curve: result.equity_curve.clone(),
+    };
+    Ok((
+        window_stats(&filtered, candles, start, end, bars_per_year)?,
+        excluded,
+    ))
+}
+
 pub fn split_stats(
     result: &BacktestResult,
     candles: &[Candle],
@@ -1040,6 +1071,27 @@ mod tests {
         assert_eq!(oos_stats.trades, 2);
         assert_approx(is_stats.total_return_pct, 100.0, 1e-9);
         assert_approx(oos_stats.total_return_pct, 10.0, 1e-9);
+    }
+
+    #[test]
+    fn verdict_window_stats_exclude_end_of_data_liquidations() {
+        let candles = vec![mk_candle(100.0, 100.0); 10];
+        let mut end_of_data = mk_trade(-9.0, 8);
+        end_of_data.reason = ExitReason::EndOfData;
+        let result = BacktestResult {
+            trades: vec![mk_trade(5.0, 6), end_of_data],
+            equity_curve: vec![1.0; 10],
+        };
+
+        let raw = window_stats(&result, &candles, 5, 10, 252.0).expect("raw window stats");
+        let (verdict, excluded) =
+            window_stats_excluding_end_of_data(&result, &candles, 5, 10, 252.0)
+                .expect("verdict window stats");
+        assert_eq!(raw.trades, 2);
+        assert_eq!(verdict.trades, 1);
+        assert_eq!(verdict.expectancy_pct, 5.0);
+        assert_eq!(excluded, 1);
+        assert_eq!(raw.total_return_pct, verdict.total_return_pct);
     }
 
     #[test]

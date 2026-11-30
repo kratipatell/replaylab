@@ -730,22 +730,41 @@ fn run_backtest(
         .map_err(|e| BacktestFailure::BadRequest(e.to_string()))?;
     let result = outcome.result;
     let stats = crate::stats::compute_stats(&result, &candles, req.bars_per_year);
+    let end_of_data_trades_excluded = result
+        .trades
+        .iter()
+        .filter(|trade| trade.reason == crate::backtest::ExitReason::EndOfData)
+        .count();
+    let verdict_result = crate::backtest::BacktestResult {
+        trades: result
+            .trades
+            .iter()
+            .filter(|trade| trade.reason != crate::backtest::ExitReason::EndOfData)
+            .copied()
+            .collect(),
+        equity_curve: result.equity_curve.clone(),
+    };
     let verdict_split = req.split.unwrap_or(crate::verdict::DEFAULT_VERDICT_SPLIT);
     let split_idx = (candles.len() as f64 * verdict_split).floor() as usize;
-    let split_pieces = crate::stats::split_stats(&result, &candles, split_idx, req.bars_per_year);
+    let split_pieces =
+        crate::stats::split_stats(&verdict_result, &candles, split_idx, req.bars_per_year);
     let (in_sample, out_of_sample, verdict) = match (req.split, split_pieces) {
         (Some(_), Ok((is, oos))) => {
-            let v = crate::verdict::assess(&is, &oos);
+            let v = crate::verdict::assess_with_exclusions(&is, &oos, end_of_data_trades_excluded);
             (Some(is), Some(oos), v)
         }
         (None, Ok((is, oos))) => {
-            let v = crate::verdict::assess(&is, &oos);
+            let v = crate::verdict::assess_with_exclusions(&is, &oos, end_of_data_trades_excluded);
             (None, None, v)
         }
         (_, Err(_)) => (
             None,
             None,
-            crate::verdict::insufficient_split(candles.len(), verdict_split),
+            crate::verdict::insufficient_split(
+                candles.len(),
+                verdict_split,
+                end_of_data_trades_excluded,
+            ),
         ),
     };
     Ok(BacktestParts {
@@ -3968,6 +3987,17 @@ mod tests {
             assert!(v["verdict"]["headline"].is_string());
             assert!(v["verdict"]["reasons"].is_array());
             assert!(v["verdict"]["oos_trades"].is_number());
+            assert!(v["verdict"]["end_of_data_trades_excluded"].is_number());
+            let excluded = v["trades"]
+                .as_array()
+                .expect("trades")
+                .iter()
+                .filter(|trade| trade["reason"] == "EndOfData")
+                .count();
+            assert_eq!(v["verdict"]["end_of_data_trades_excluded"], excluded as u64);
+            if split.is_some() {
+                assert_eq!(v["verdict"]["oos_trades"], v["out_of_sample"]["trades"]);
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
