@@ -1,11 +1,6 @@
-// One small seam for reading video text with a swappable AI provider.
-// Server code only: keys stay out of the browser. Never log keys or user text.
+// Server-only Gemini client. Never log keys or user text.
 
 import { GoogleGenAI } from "@google/genai";
-
-export interface JsonReader {
-  generateJson(system: string, user: string): Promise<string>;
-}
 
 export type LlmFailure = "missing_key" | "rate_limited" | "unavailable";
 
@@ -71,7 +66,7 @@ function mentionsQuota(message: string): boolean {
   );
 }
 
-// Maps an SDK failure to a safe, user-facing message. The raw provider text
+// Maps an SDK failure to a safe, user-facing message. The raw SDK text
 // rides along in `detail` for the server log only, never for the page.
 export function toLlmError(e: unknown): LlmError {
   if (e instanceof LlmError) {
@@ -131,58 +126,35 @@ export function sanitizeLogMessage(text: string): string {
   return out.slice(0, 300);
 }
 
-export function providerLogLine(e: LlmError): string {
+export function llmLogLine(e: LlmError): string {
   const status = e.status === null ? "unknown" : String(e.status);
-  return `check/extract provider failure status=${status} message=${sanitizeLogMessage(e.detail ?? e.message)}`;
+  return `check/extract Gemini failure status=${status} message=${sanitizeLogMessage(e.detail ?? e.message)}`;
 }
 
-class GeminiReader implements JsonReader {
-  constructor(
-    private apiKey: string,
-    private model: string,
-  ) {}
-
-  async generateJson(system: string, user: string): Promise<string> {
-    try {
-      const ai = new GoogleGenAI({ apiKey: this.apiKey });
-      const res = await ai.models.generateContent({
-        model: this.model,
-        contents: user,
-        config: {
-          systemInstruction: system,
-          responseMimeType: "application/json",
-          temperature: 0,
-          maxOutputTokens: 2000,
-        },
-      });
-      const text = res.text?.trim() ?? "";
-      if (text === "") {
-        throw new LlmError("unavailable", "The reader returned nothing.");
-      }
-      return text;
-    } catch (e) {
-      throw toLlmError(e);
-    }
+export async function generateJson(system: string, user: string): Promise<string> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  const model = process.env.GEMINI_MODEL;
+  if (!apiKey || !model) {
+    throw new LlmError("missing_key", "AI is not configured.");
   }
-}
-
-export function llmReader(): JsonReader {
-  const name = (process.env.LLM_PROVIDER ?? "gemini").trim().toLowerCase();
-  if (name === "gemini") {
-    const apiKey = process.env.GEMINI_API_KEY;
-    const model = process.env.GEMINI_MODEL;
-    if (!apiKey || !model) {
-      throw new LlmError("missing_key", "AI is not configured.");
+  try {
+    const ai = new GoogleGenAI({ apiKey });
+    const response = await ai.models.generateContent({
+      model,
+      contents: user,
+      config: {
+        systemInstruction: system,
+        responseMimeType: "application/json",
+        temperature: 0,
+        maxOutputTokens: 2000,
+      },
+    });
+    const text = response.text?.trim() ?? "";
+    if (text === "") {
+      throw new LlmError("unavailable", "The reader returned nothing.");
     }
-    return new GeminiReader(apiKey, model);
+    return text;
+  } catch (e) {
+    throw toLlmError(e);
   }
-  throw new LlmError(
-    "unavailable",
-    `Unknown AI provider "${name}". Set LLM_PROVIDER to "gemini".`,
-    { http: 500 },
-  );
-}
-
-export function generateJson(system: string, user: string): Promise<string> {
-  return llmReader().generateJson(system, user);
 }

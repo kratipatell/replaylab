@@ -8,7 +8,7 @@ import {
   modelOutputSchema,
   takeDailyHit,
 } from "@/lib/check";
-import { LlmError, generateJson, providerLogLine } from "@/lib/llm";
+import { LlmError, generateJson, llmLogLine } from "@/lib/llm";
 
 const DEFAULT_DAILY_LIMIT = 20;
 
@@ -75,11 +75,11 @@ export async function POST(req: Request): Promise<Response> {
     }
   } catch (e) {
     if (e instanceof LlmError) {
-      console.error(providerLogLine(e));
+      console.error(llmLogLine(e));
       return error(e.message, e.httpStatus);
     }
     console.error(
-      "check/extract provider failure status=unknown message=[unexpected]",
+      "check/extract Gemini failure status=unknown message=[unexpected]",
     );
     return error("The reader failed. Try again in a moment.", 502);
   }

@@ -9,7 +9,7 @@ vi.mock("@/lib/llm", () => ({
     readonly httpStatus = 500;
   },
   generateJson,
-  providerLogLine: () => "provider failure",
+  llmLogLine: () => "Gemini failure",
 }));
 
 import { POST } from "./route";

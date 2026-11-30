@@ -1,37 +1,45 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+const { generateContent } = vi.hoisted(() => ({
+  generateContent: vi.fn(),
+}));
+
+vi.mock("@google/genai", () => ({
+  GoogleGenAI: class {
+    models = { generateContent };
+  },
+}));
+
 import {
   LlmError,
   generateJson,
-  llmReader,
-  providerLogLine,
+  llmLogLine,
   sanitizeLogMessage,
   toLlmError,
 } from "./llm";
 
 const SAVED = {
-  LLM_PROVIDER: process.env.LLM_PROVIDER,
   GEMINI_API_KEY: process.env.GEMINI_API_KEY,
   GEMINI_MODEL: process.env.GEMINI_MODEL,
 };
 
 afterEach(() => {
-  process.env.LLM_PROVIDER = SAVED.LLM_PROVIDER;
   process.env.GEMINI_API_KEY = SAVED.GEMINI_API_KEY;
   process.env.GEMINI_MODEL = SAVED.GEMINI_MODEL;
+  generateContent.mockReset();
 });
 
 function clearEnv(): void {
-  delete process.env.LLM_PROVIDER;
   delete process.env.GEMINI_API_KEY;
   delete process.env.GEMINI_MODEL;
 }
 
-describe("llm provider", () => {
-  it("defaults to gemini and fails without a key", () => {
+describe("Gemini JSON client", () => {
+  it("fails without a key", async () => {
     clearEnv();
     try {
-      llmReader();
-      expect.unreachable("gemini without a key must fail");
+      await generateJson("system", "user");
+      expect.unreachable("Gemini without a key must fail");
     } catch (e) {
       expect(e).toBeInstanceOf(LlmError);
       expect((e as LlmError).kind).toBe("missing_key");
@@ -39,11 +47,11 @@ describe("llm provider", () => {
     }
   });
 
-  it("fails without a model and leaks no key details", () => {
+  it("fails without a model and leaks no key details", async () => {
     clearEnv();
     process.env.GEMINI_API_KEY = "secret-key-material";
     try {
-      llmReader();
+      await generateJson("system", "user");
       expect.unreachable("gemini without a model must fail");
     } catch (e) {
       expect(e).toBeInstanceOf(LlmError);
@@ -51,36 +59,12 @@ describe("llm provider", () => {
     }
   });
 
-  it("rejects an unknown provider with a clear error", () => {
-    clearEnv();
-    process.env.LLM_PROVIDER = "mystery";
-    try {
-      llmReader();
-      expect.unreachable("unknown provider must fail");
-    } catch (e) {
-      expect(e).toBeInstanceOf(LlmError);
-      expect((e as LlmError).message).toMatch(/unknown.*mystery/i);
-      expect((e as LlmError).message).toMatch(/gemini/);
-    }
-  });
-
-  it("generateJson surfaces the provider error without calling a model", async () => {
-    clearEnv();
-    try {
-      await generateJson("sys", "user");
-      expect.unreachable("generateJson without a key must fail");
-    } catch (e) {
-      expect(e).toBeInstanceOf(LlmError);
-      expect((e as LlmError).kind).toBe("missing_key");
-    }
-  });
-
-  it("treats an empty model id as not configured", () => {
+  it("treats an empty model id as not configured", async () => {
     clearEnv();
     process.env.GEMINI_API_KEY = "key";
     process.env.GEMINI_MODEL = "";
     try {
-      llmReader();
+      await generateJson("system", "user");
       expect.unreachable("empty model must fail");
     } catch (e) {
       expect(e).toBeInstanceOf(LlmError);
@@ -89,11 +73,34 @@ describe("llm provider", () => {
     }
   });
 
-  it("accepts any configured model id with no hardcoded fallback", () => {
-    clearEnv();
+  it("sends the prompt as JSON and trims the model response", async () => {
     process.env.GEMINI_API_KEY = "key";
-    process.env.GEMINI_MODEL = "some-future-free-model";
-    expect(() => llmReader()).not.toThrow();
+    process.env.GEMINI_MODEL = "gemini-test-model";
+    generateContent.mockResolvedValue({ text: '  {"ok":true}  ' });
+
+    await expect(generateJson("system prompt", "user prompt")).resolves.toBe(
+      '{"ok":true}',
+    );
+    expect(generateContent).toHaveBeenCalledWith({
+      model: "gemini-test-model",
+      contents: "user prompt",
+      config: {
+        systemInstruction: "system prompt",
+        responseMimeType: "application/json",
+        temperature: 0,
+        maxOutputTokens: 2000,
+      },
+    });
+  });
+
+  it("maps an empty Gemini response to an unavailable error", async () => {
+    process.env.GEMINI_API_KEY = "key";
+    process.env.GEMINI_MODEL = "gemini-test-model";
+    generateContent.mockResolvedValue({ text: "  " });
+    await expect(generateJson("system", "user")).rejects.toMatchObject({
+      kind: "unavailable",
+      message: "The reader returned nothing.",
+    });
   });
 });
 
@@ -147,9 +154,9 @@ describe("provider error mapping", () => {
   });
 });
 
-describe("provider log line", () => {
+describe("Gemini log line", () => {
   it("logs status and message with keys stripped", () => {
-    const line = providerLogLine(
+    const line = llmLogLine(
       toLlmError({ status: 401, message: "key AIzaSyD-abc123XYZ789 rejected" }),
     );
     expect(line).toContain("status=401");
@@ -158,7 +165,7 @@ describe("provider log line", () => {
   });
 
   it("strips api key patterns", () => {
-    const line = providerLogLine(
+    const line = llmLogLine(
       toLlmError({ status: 500, message: "bad api_key=SECRETVALUE123 here" }),
     );
     expect(line).not.toContain("SECRETVALUE123");

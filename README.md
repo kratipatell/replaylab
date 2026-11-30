@@ -107,7 +107,6 @@ use a `NEXT_PUBLIC_` prefix.
 | `DEMO_MODE` | Engine | `false` | Seeds three deterministic sample paper agents and rejects agent mutations. |
 | `PREWARM` | Engine | unset | Optional comma-separated `SYMBOL:interval:years` cache requests, e.g. `BTCUSDT:1h:5`. Runs in the background; each entry is capped at 100,000 candles. |
 | `NEXT_PUBLIC_API_URL` | Frontend | `http://127.0.0.1:8080` | Public engine base URL used by browser requests; baked in at build time. |
-| `LLM_PROVIDER` | Frontend server | `gemini` | Check-page provider; only Gemini is supported. |
 | `GEMINI_API_KEY` | Frontend server | unset | Google AI Studio credential for Check. Keep server-side only. |
 | `GEMINI_MODEL` | Frontend server | unset | Gemini model identifier. |
 | `CHECK_API_ENABLED` | Frontend server | `false` | Enables the public Check route's paid Gemini calls. Set `true` explicitly, including in demo deployments. |
