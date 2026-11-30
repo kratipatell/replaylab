@@ -37,6 +37,7 @@ const MAX_EQUITY_LIMIT: i64 = 5_000;
 pub struct Limits {
     pub backtest: Arc<RateLimiter>,
     pub walk_forward: Arc<RateLimiter>,
+    pub client_ip_header: Option<HeaderName>,
     pub backtest_timeout: Duration,
     pub demo_mode: bool,
     pub prewarm_done: Arc<AtomicBool>,
@@ -55,6 +56,7 @@ impl Limits {
         Self {
             backtest: Arc::new(RateLimiter::per_minute(backtest_per_min)),
             walk_forward: Arc::new(RateLimiter::per_minute(walk_forward_per_min)),
+            client_ip_header: None,
             backtest_timeout: Duration::from_secs(DEFAULT_BACKTEST_TIMEOUT_SECS),
             demo_mode: false,
             prewarm_done: Arc::new(AtomicBool::new(true)),
@@ -63,6 +65,11 @@ impl Limits {
 
     pub fn with_backtest_timeout(mut self, secs: u64) -> Self {
         self.backtest_timeout = Duration::from_secs(secs);
+        self
+    }
+
+    pub fn with_client_ip_header(mut self, header: Option<HeaderName>) -> Self {
+        self.client_ip_header = header;
         self
     }
 
@@ -83,19 +90,18 @@ impl Default for Limits {
     }
 }
 
-// A reverse proxy makes the peer address the proxy, so the forwarded address
-// comes first; the peer address covers direct connections.
 struct ClientIp(String);
 
 impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientIp {
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let forwarded = parts
-            .headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
+        let configured = parts
+            .extensions
+            .get::<Option<HeaderName>>()
+            .and_then(Option::as_ref)
+            .and_then(|name| parts.headers.get(name))
+            .and_then(|value| value.to_str().ok())
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let peer = parts
@@ -103,7 +109,7 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientIp {
             .get::<ConnectInfo<SocketAddr>>()
             .map(|info| info.0.ip().to_string());
         Ok(ClientIp(
-            forwarded
+            configured
                 .map(str::to_string)
                 .or(peer)
                 .unwrap_or_else(|| "unknown".to_string()),
@@ -181,6 +187,7 @@ fn router_with_template_json(
             HeaderName::from_static(ADMIN_HEADER),
         ]);
     let templates = Arc::new(crate::templates::TemplateCatalog::from_json(template_json)?);
+    let client_ip_header = limits.client_ip_header.clone();
     Ok(Router::new()
         .route("/health", get(health))
         .route("/templates", get(list_templates))
@@ -204,6 +211,7 @@ fn router_with_template_json(
         .with_state(state)
         .layer(Extension(templates))
         .layer(DefaultBodyLimit::max(BODY_LIMIT_BYTES))
+        .layer(Extension(client_ip_header))
         .layer(Extension(Arc::new(limits)))
         .layer(middleware::from_fn(log_request))
         .layer(cors))
@@ -2701,6 +2709,87 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn configured_client_ip_header_ignores_spoofed_forwarded_for() {
+        let dir = temp_dir("configured_client_ip_header");
+        let limits = Limits::new(30, 1)
+            .with_client_ip_header(Some(HeaderName::from_static("fly-client-ip")));
+        let router =
+            app_with_limits(test_state(dir.clone()), DEFAULT_ORIGIN, limits).expect("router");
+        let request = |fly_ip: &str, forwarded: &str| {
+            Request::post("/walk-forward")
+                .header("content-type", "application/json")
+                .header("fly-client-ip", fly_ip)
+                .header("x-forwarded-for", forwarded)
+                .body(Body::from("{}"))
+                .expect("request")
+        };
+
+        let first = router
+            .clone()
+            .oneshot(request("203.0.113.10", "198.51.100.1"))
+            .await
+            .expect("first response");
+        assert!(first.status().is_client_error());
+        assert_ne!(first.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let spoofed = router
+            .clone()
+            .oneshot(request("203.0.113.10", "198.51.100.2"))
+            .await
+            .expect("spoofed response");
+        assert_eq!(spoofed.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let other_client = router
+            .oneshot(request("203.0.113.11", "198.51.100.1"))
+            .await
+            .expect("other client response");
+        assert!(other_client.status().is_client_error());
+        assert_ne!(other_client.status(), StatusCode::TOO_MANY_REQUESTS);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rate_limit_uses_peer_address_when_no_client_ip_header_is_configured() {
+        let dir = temp_dir("peer_client_ip");
+        let router = app_with_limits(test_state(dir.clone()), DEFAULT_ORIGIN, Limits::new(30, 1))
+            .expect("router");
+        let request = |peer: [u8; 4], forwarded: &str| {
+            let mut request = Request::post("/walk-forward")
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", forwarded)
+                .body(Body::from("{}"))
+                .expect("request");
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from((peer, 8080))));
+            request
+        };
+
+        let first = router
+            .clone()
+            .oneshot(request([192, 0, 2, 1], "198.51.100.1"))
+            .await
+            .expect("first response");
+        assert!(first.status().is_client_error());
+        assert_ne!(first.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let spoofed = router
+            .clone()
+            .oneshot(request([192, 0, 2, 1], "198.51.100.2"))
+            .await
+            .expect("spoofed response");
+        assert_eq!(spoofed.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let other_peer = router
+            .oneshot(request([192, 0, 2, 2], "198.51.100.1"))
+            .await
+            .expect("other peer response");
+        assert!(other_peer.status().is_client_error());
+        assert_ne!(other_peer.status(), StatusCode::TOO_MANY_REQUESTS);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

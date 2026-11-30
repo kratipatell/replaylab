@@ -83,6 +83,7 @@ async fn main() {
         state,
         &cfg.origins,
         Limits::new(cfg.backtest_per_min, cfg.walk_forward_per_min)
+            .with_client_ip_header(cfg.client_ip_header)
             .with_backtest_timeout(cfg.backtest_timeout_secs)
             .with_demo_mode(cfg.demo_mode)
             .with_prewarm_done(prewarm_done),

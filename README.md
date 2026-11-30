@@ -96,6 +96,7 @@ use a `NEXT_PUBLIC_` prefix.
 | `HOST` | Engine | `127.0.0.1` | Listen IP; use `0.0.0.0` in a container. |
 | `PORT` | Engine | `8080` | Listen port. |
 | `ALLOWED_ORIGINS` | Engine | `http://localhost:3000` | Comma-separated, explicit browser origins. Wildcards are rejected. |
+| `CLIENT_IP_HEADER` | Engine | unset | Optional trusted-proxy IP header for rate limits. Fly sets `Fly-Client-IP`; unset uses the peer address. Only configure a header your proxy overwrites. |
 | `CACHE_DIR` | Engine | `.cache` | Candle cache directory. |
 | `DB_PATH` | Engine | `$CACHE_DIR/runs.db` | SQLite database path. |
 | `BINANCE_BASE_URL` | Engine | `https://api.binance.com` | Binance market-data endpoint. Use `https://data-api.binance.vision` when the default host is blocked. |

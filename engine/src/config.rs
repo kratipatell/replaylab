@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use axum::http::HeaderValue;
+use axum::http::{HeaderName, HeaderValue};
 
 pub struct Config {
     pub host: String,
@@ -10,6 +10,7 @@ pub struct Config {
     pub db_path: PathBuf,
     pub base_url: Option<String>,
     pub origins: String,
+    pub client_ip_header: Option<HeaderName>,
     pub backtest_per_min: u32,
     pub walk_forward_per_min: u32,
     pub backtest_timeout_secs: u64,
@@ -22,6 +23,8 @@ pub struct Config {
 pub enum ConfigError {
     #[error("invalid ALLOWED_ORIGINS: {0}")]
     BadOrigins(String),
+    #[error("invalid CLIENT_IP_HEADER: {0}")]
+    ClientIpHeader(String),
     #[error(
         "invalid PREWARM entry {0:?}; expected SYMBOL:interval:years with at most 100000 candles"
     )]
@@ -121,6 +124,14 @@ impl Config {
         let origins_raw =
             get("ALLOWED_ORIGINS").unwrap_or_else(|| "http://localhost:3000".to_string());
         parse_origins(&origins_raw).map_err(ConfigError::BadOrigins)?;
+        let client_ip_header = get("CLIENT_IP_HEADER")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(|value| {
+                HeaderName::from_bytes(value.as_bytes())
+                    .map_err(|error| ConfigError::ClientIpHeader(error.to_string()))
+            })
+            .transpose()?;
         let admin_token = get("ADMIN_TOKEN")
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
@@ -131,6 +142,7 @@ impl Config {
             db_path,
             base_url,
             origins: origins_raw,
+            client_ip_header,
             backtest_per_min: parse_or(get("BACKTEST_RATE_PER_MIN"), 30),
             walk_forward_per_min: parse_or(get("WALK_FORWARD_RATE_PER_MIN"), 5),
             backtest_timeout_secs: parse_u64_in(get("BACKTEST_TIMEOUT_SECS"), 60, 5, 600),
@@ -163,6 +175,7 @@ mod tests {
         assert_eq!(cfg.db_path, PathBuf::from(".cache/runs.db"));
         assert_eq!(cfg.base_url, None);
         assert_eq!(cfg.origins, "http://localhost:3000");
+        assert_eq!(cfg.client_ip_header, None);
         assert_eq!(cfg.backtest_per_min, 30);
         assert_eq!(cfg.walk_forward_per_min, 5);
         assert_eq!(cfg.admin_token, None);
@@ -179,6 +192,7 @@ mod tests {
             ("DB_PATH", "/tmp/runs.sqlite"),
             ("BINANCE_BASE_URL", "https://mirror.example"),
             ("ALLOWED_ORIGINS", "http://a.example, https://b.example"),
+            ("CLIENT_IP_HEADER", "Fly-Client-IP"),
             ("BACKTEST_RATE_PER_MIN", "7"),
             ("WALK_FORWARD_RATE_PER_MIN", "3"),
             ("ADMIN_TOKEN", "s3cret"),
@@ -191,6 +205,10 @@ mod tests {
         assert_eq!(cfg.db_path, PathBuf::from("/tmp/runs.sqlite"));
         assert_eq!(cfg.base_url.as_deref(), Some("https://mirror.example"));
         assert_eq!(cfg.origins, "http://a.example, https://b.example");
+        assert_eq!(
+            cfg.client_ip_header.as_ref(),
+            Some(&HeaderName::from_static("fly-client-ip"))
+        );
         assert_eq!(cfg.backtest_per_min, 7);
         assert_eq!(cfg.walk_forward_per_min, 3);
         assert_eq!(cfg.admin_token.as_deref(), Some("s3cret"));
@@ -224,6 +242,12 @@ mod tests {
             "http://ok.example,bad\norigin",
         )]));
         assert!(matches!(cfg, Err(ConfigError::BadOrigins(_))));
+    }
+
+    #[test]
+    fn invalid_client_ip_header_is_rejected() {
+        let cfg = Config::from_lookup(lookup(&[("CLIENT_IP_HEADER", "bad header")]));
+        assert!(matches!(cfg, Err(ConfigError::ClientIpHeader(_))));
     }
 
     #[test]
