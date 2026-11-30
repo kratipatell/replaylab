@@ -93,17 +93,6 @@ export async function POST(req: Request): Promise<Response> {
 
   const out = modelOutputSchema.safeParse(json);
   if (!out.success) {
-    // TEMP DEBUG: remove after diagnosing the schema failure.
-    console.error(
-      "check/extract TEMP DEBUG schema issues:",
-      JSON.stringify(
-        out.error.issues.map((i) => ({
-          path: i.path.join("."),
-          code: i.code,
-          message: i.message,
-        })),
-      ).slice(0, 1000),
-    );
     return error(
       "The reader returned something unexpected. Try again with more detail in the text.",
       502,
@@ -119,10 +108,6 @@ export async function POST(req: Request): Promise<Response> {
   );
   for (const p of out.data.parameters) {
     if (!slots.has(p.path)) {
-      // TEMP DEBUG: remove after diagnosing the schema failure.
-      console.error(
-        `check/extract TEMP DEBUG unknown parameter path: ${p.path}`,
-      );
       return error(
         "The reader returned something unexpected. Try again with more detail in the text.",
         502,
@@ -131,10 +116,6 @@ export async function POST(req: Request): Promise<Response> {
     if (p.source !== "missing") {
       const at = slots.get(p.path);
       if (p.value === null || at === undefined || p.value !== at) {
-        // TEMP DEBUG: remove after diagnosing the schema failure.
-        console.error(
-          `check/extract TEMP DEBUG value mismatch at path: ${p.path}`,
-        );
         return error(
           "The reader returned something unexpected. Try again with more detail in the text.",
           502,
@@ -144,10 +125,6 @@ export async function POST(req: Request): Promise<Response> {
   }
   for (const path of slots.keys()) {
     if (!out.data.parameters.some((p) => p.path === path)) {
-      // TEMP DEBUG: remove after diagnosing the schema failure.
-      console.error(
-        `check/extract TEMP DEBUG strategy value missing from parameters: ${path}`,
-      );
       return error(
         "The reader returned something unexpected. Try again with more detail in the text.",
         502,

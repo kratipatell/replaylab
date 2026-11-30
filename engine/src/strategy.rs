@@ -730,7 +730,6 @@ pub fn rules_v2_setup(
         cfg.fee_bps,
         cfg.slippage_bps,
     )?;
-    // Full-equity sizing matches v1 behaviour.
     let sizing = crate::sizing::Sizing::RiskPct {
         risk_pct: 100.0,
         stop_pct: 100.0,

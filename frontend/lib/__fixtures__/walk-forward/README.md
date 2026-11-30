@@ -1,7 +1,7 @@
 # Walk-forward contract captures
 
 Real responses from the engine's `POST /walk-forward`, used by
-`lib/walkforward.contract.test.ts`. They are not edited by hand.
+`lib/walkforward.contract.test.tsx`. They are not edited by hand.
 
 Regenerated on 2026-11-21 against the engine built from this repo, with
 `CACHE_DIR` holding the BTCUSDT 1h candles copied from `engine/.cache/`, so
