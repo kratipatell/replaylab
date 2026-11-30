@@ -102,7 +102,7 @@ use a `NEXT_PUBLIC_` prefix.
 | `BINANCE_BASE_URL` | Engine | `https://api.binance.com` | Binance market-data endpoint. Use `https://data-api.binance.vision` when the default host is blocked. |
 | `BACKTEST_RATE_PER_MIN` | Engine | `30` | Backtest requests per minute per IP. |
 | `WALK_FORWARD_RATE_PER_MIN` | Engine | `5` | Walk-forward requests per minute per IP. |
-| `BACKTEST_TIMEOUT_SECS` | Engine | `60` | Backtest/agent candle-load timeout; accepted range is 5–600. |
+| `BACKTEST_TIMEOUT_SECS` | Engine | `60` | Backtest/agent candle-load timeout. Invalid or out-of-range values fall back to `60`; valid values are 5–600 seconds. |
 | `ADMIN_TOKEN` | Engine | unset | Enables admin routes when set; send it in `x-admin-token`. Unset means fail closed. |
 | `DEMO_MODE` | Engine | `false` | Seeds three deterministic sample paper agents and rejects agent mutations. |
 | `PREWARM` | Engine | unset | Optional comma-separated `SYMBOL:interval:years` cache requests, e.g. `BTCUSDT:1h:5`. Runs in the background; each entry is capped at 100,000 candles. |
