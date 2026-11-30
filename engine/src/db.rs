@@ -60,6 +60,7 @@ pub struct AgentEquityPoint {
 
 pub struct AgentAdvanceWrite<'a> {
     pub id: &'a str,
+    pub expected_last_ts: Option<i64>,
     pub status: &'a str,
     pub equity: f64,
     pub last_price: f64,
@@ -794,15 +795,16 @@ impl Db {
             .execute(
                 "UPDATE agents
                  SET status = ?2, equity = ?3, last_price = ?4, last_ts = ?5,
-                     snapshot = ?6, last_error = NULL
-                 WHERE id = ?1",
+                      snapshot = ?6, last_error = NULL
+                 WHERE id = ?1 AND last_ts IS ?7",
                 params![
                     advance.id,
                     advance.status,
                     advance.equity,
                     advance.last_price,
                     advance.last_ts,
-                    advance.snapshot
+                    advance.snapshot,
+                    advance.expected_last_ts
                 ],
             )
             .map_err(|e| DbError::AgentHistory(e.to_string()))?;
@@ -817,6 +819,34 @@ impl Db {
             .map_err(|e| DbError::AgentHistory(e.to_string()))?;
         trim_agent_decisions(&tx, advance.id).map_err(|e| DbError::AgentHistory(e.to_string()))?;
         trim_agent_equity(&tx, advance.id).map_err(|e| DbError::AgentHistory(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| DbError::AgentHistory(e.to_string()))?;
+        Ok(true)
+    }
+
+    pub fn set_agent_snapshot_with_equity_if_last_ts(
+        &self,
+        id: &str,
+        expected_last_ts: Option<i64>,
+        snapshot: &str,
+        equity_points: &[crate::agent::EquityPoint],
+    ) -> Result<bool, DbError> {
+        let mut conn = self.conn.lock().map_err(|e| DbError::Lock(e.to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| DbError::AgentHistory(e.to_string()))?;
+        let updated = tx
+            .execute(
+                "UPDATE agents SET snapshot = ?2 WHERE id = ?1 AND last_ts IS ?3",
+                params![id, snapshot, expected_last_ts],
+            )
+            .map_err(|e| DbError::AgentHistory(e.to_string()))?;
+        if updated == 0 {
+            return Ok(false);
+        }
+        insert_agent_equity(&tx, id, equity_points)
+            .map_err(|e| DbError::AgentHistory(e.to_string()))?;
+        trim_agent_equity(&tx, id).map_err(|e| DbError::AgentHistory(e.to_string()))?;
         tx.commit()
             .map_err(|e| DbError::AgentHistory(e.to_string()))?;
         Ok(true)
@@ -1140,6 +1170,7 @@ mod tests {
         assert!(db
             .save_agent_advance(AgentAdvanceWrite {
                 id: "ag",
+                expected_last_ts: None,
                 status: "running",
                 equity: 10_000.0,
                 last_price: 100.0,
@@ -1164,6 +1195,78 @@ mod tests {
             .expect("equity count");
         assert_eq!(decision_count, 0);
         assert_eq!(equity_count, 0);
+    }
+
+    #[test]
+    fn stale_agent_advance_persists_nothing() {
+        let db = Db::open_in_memory().expect("mem db");
+        db.create_agent(
+            "ag",
+            "Paper",
+            &strategy_json(),
+            None,
+            10_000.0,
+            &RiskLimits::default(),
+        )
+        .expect("create");
+        let decision = |bar_ts| DecisionEvent {
+            bar_ts,
+            kind: "signal_received".to_string(),
+            seq: 0,
+            reason: Some("long".to_string()),
+            price: None,
+            qty: None,
+            requested_qty: None,
+            configured: None,
+            observed: None,
+            equity: 10_000.0,
+        };
+        let point = |bar_ts| crate::agent::EquityPoint {
+            bar_ts,
+            equity: 10_000.0,
+        };
+        assert!(db
+            .save_agent_advance(AgentAdvanceWrite {
+                id: "ag",
+                expected_last_ts: None,
+                status: "running",
+                equity: 10_000.0,
+                last_price: 100.0,
+                last_ts: 10,
+                snapshot: "current",
+                decisions: &[decision(10)],
+                equity_points: &[point(10)],
+            })
+            .expect("first advance"));
+
+        assert!(!db
+            .save_agent_advance(AgentAdvanceWrite {
+                id: "ag",
+                expected_last_ts: None,
+                status: "running",
+                equity: 9_000.0,
+                last_price: 90.0,
+                last_ts: 20,
+                snapshot: "stale",
+                decisions: &[decision(20)],
+                equity_points: &[point(20)],
+            })
+            .expect("stale advance"));
+
+        let row = db.get_agent("ag").expect("get").expect("exists");
+        assert_eq!(row.snapshot.as_deref(), Some("current"));
+        assert_eq!(row.summary.last_ts, Some(10));
+        assert_eq!(row.summary.equity, 10_000.0);
+        assert_eq!(
+            db.list_agent_decisions("ag", 10, None)
+                .expect("decisions")
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.list_agent_equity("ag", 10, None).expect("equity").len(),
+            1
+        );
     }
 
     #[test]
@@ -1294,6 +1397,7 @@ mod tests {
         assert!(db
             .save_agent_advance(AgentAdvanceWrite {
                 id: "ag",
+                expected_last_ts: None,
                 status: "running",
                 equity: 10_001.0,
                 last_price: 100.0,

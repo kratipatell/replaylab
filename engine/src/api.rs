@@ -2022,6 +2022,7 @@ async fn advance_agent(
         )
         .into_response();
     };
+    let expected_last_ts = row.summary.last_ts;
     let mut snapshot = match crate::agent::AgentSnapshot::from_json(text) {
         Ok(snapshot) => snapshot,
         Err(e) => {
@@ -2072,12 +2073,24 @@ async fn advance_agent(
                         .into_response()
                 }
             };
-            if let Err(e) =
-                state
-                    .db
-                    .set_agent_snapshot_with_equity(&id, &json, &prior_equity_points)
-            {
-                return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+            match state.db.set_agent_snapshot_with_equity_if_last_ts(
+                &id,
+                expected_last_ts,
+                &json,
+                &prior_equity_points,
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return err_json(
+                        StatusCode::CONFLICT,
+                        format!("agent {id} advanced concurrently; retry"),
+                    )
+                    .into_response()
+                }
+                Err(e) => {
+                    return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                        .into_response()
+                }
             }
         }
         return match agent_or_404(&state, &id).and_then(|row| agent_detail(&state, row)) {
@@ -2120,8 +2133,9 @@ async fn advance_agent(
         };
         let mut equity_points = prior_equity_points;
         equity_points.extend(outcome.equity_points.iter().cloned());
-        if let Err(e) = state.db.save_agent_advance(crate::db::AgentAdvanceWrite {
+        let saved = match state.db.save_agent_advance(crate::db::AgentAdvanceWrite {
             id: &id,
+            expected_last_ts,
             status: status.as_str(),
             equity: outcome.equity,
             last_price: outcome.last_price,
@@ -2130,7 +2144,17 @@ async fn advance_agent(
             decisions: &outcome.events,
             equity_points: &equity_points,
         }) {
-            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+            Ok(saved) => saved,
+            Err(e) => {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+            }
+        };
+        if !saved {
+            return err_json(
+                StatusCode::CONFLICT,
+                format!("agent {id} advanced concurrently; retry"),
+            )
+            .into_response();
         }
     } else if reconciled {
         let json = match snapshot.to_json() {
@@ -2139,11 +2163,23 @@ async fn advance_agent(
                 return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
             }
         };
-        if let Err(e) = state
-            .db
-            .set_agent_snapshot_with_equity(&id, &json, &prior_equity_points)
-        {
-            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        match state.db.set_agent_snapshot_with_equity_if_last_ts(
+            &id,
+            expected_last_ts,
+            &json,
+            &prior_equity_points,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                return err_json(
+                    StatusCode::CONFLICT,
+                    format!("agent {id} advanced concurrently; retry"),
+                )
+                .into_response()
+            }
+            Err(e) => {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+            }
         }
     }
     match agent_or_404(&state, &id).and_then(|row| agent_detail(&state, row)) {
@@ -2367,6 +2403,34 @@ mod tests {
             end_ms: i64,
             limit: usize,
         ) -> Result<Vec<crate::types::Candle>, crate::feeds::FeedError> {
+            Ok(self
+                .data
+                .iter()
+                .filter(|c| c.ts >= start_ms && c.ts <= end_ms)
+                .take(limit)
+                .cloned()
+                .collect())
+        }
+    }
+
+    struct ConcurrentAdvanceSource {
+        data: Vec<crate::types::Candle>,
+        barrier: Arc<std::sync::Barrier>,
+        synchronize: Arc<AtomicBool>,
+    }
+
+    impl crate::feeds::KlineSource for ConcurrentAdvanceSource {
+        fn fetch(
+            &self,
+            _symbol: &str,
+            _interval: &str,
+            start_ms: i64,
+            end_ms: i64,
+            limit: usize,
+        ) -> Result<Vec<crate::types::Candle>, crate::feeds::FeedError> {
+            if self.synchronize.load(Ordering::Acquire) {
+                self.barrier.wait();
+            }
             Ok(self
                 .data
                 .iter()
@@ -4757,6 +4821,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overlapping_agent_advances_allow_only_one_snapshot_write() {
+        let dir = temp_dir("overlapping_agent_advances");
+        let fake = FakeSource::new();
+        let synchronize = Arc::new(AtomicBool::new(false));
+        let state = AppState {
+            source: Arc::new(ConcurrentAdvanceSource {
+                data: fake.data.clone(),
+                barrier: Arc::new(std::sync::Barrier::new(2)),
+                synchronize: synchronize.clone(),
+            }),
+            cache_dir: dir.clone(),
+            jobs: Arc::new(JobStore::default()),
+            db: Arc::new(crate::db::Db::open_in_memory().expect("mem db")),
+            admin_token: None,
+        };
+        let db = state.db.clone();
+        let router = app(state);
+        let step = 3_600_000_i64;
+        let (status, created) = create_agent(
+            &router,
+            serde_json::json!({
+                "name": "Concurrent BTC",
+                "strategy": valid_strategy(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "create: {created}");
+        let id = created["agent"]["id"].as_str().expect("id");
+        let started = router
+            .clone()
+            .oneshot(json_req(
+                &format!("/agents/{id}/start"),
+                &serde_json::json!({
+                    "start_ms": fake.start(),
+                    "end_ms": fake.start() + step * 100,
+                }),
+            ))
+            .await
+            .expect("start response");
+        assert_eq!(started.status(), StatusCode::OK);
+        synchronize.store(true, Ordering::Release);
+
+        let (first, second) = tokio::join!(
+            router.clone().oneshot(json_req(
+                &format!("/agents/{id}/advance"),
+                &serde_json::json!({ "end_ms": fake.end() }),
+            )),
+            router.clone().oneshot(json_req(
+                &format!("/agents/{id}/advance"),
+                &serde_json::json!({ "end_ms": fake.end() }),
+            )),
+        );
+        let statuses = [
+            first.expect("first advance response").status(),
+            second.expect("second advance response").status(),
+        ];
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|status| **status == StatusCode::OK)
+                .count(),
+            1,
+            "one request commits: {statuses:?}"
+        );
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|status| **status == StatusCode::CONFLICT)
+                .count(),
+            1,
+            "the stale request conflicts: {statuses:?}"
+        );
+
+        let row = db.get_agent(id).expect("get agent").expect("agent exists");
+        assert_eq!(row.summary.last_ts, Some(fake.end()));
+        assert_eq!(
+            db.list_agent_equity(id, 5_000, None)
+                .expect("equity history")
+                .len(),
+            300
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn stopping_open_agent_flattens_once_and_replaces_the_last_equity_point() {
         let dir = temp_dir("agent_stop_flatten");
         let state = test_state(dir.clone());
@@ -4909,6 +5058,7 @@ mod tests {
         assert!(db
             .save_agent_advance(crate::db::AgentAdvanceWrite {
                 id: &id,
+                expected_last_ts: None,
                 status: "running",
                 equity: 10_400.0,
                 last_price: 100.0,
