@@ -996,13 +996,14 @@ impl Simulator {
 
 /// A finished run plus the halt that stopped it, if any.
 #[derive(Debug, Clone, PartialEq)]
-pub struct RiskOutcome {
+pub(crate) struct RiskOutcome {
     pub result: BacktestResult,
     pub halt: Option<HaltLimit>,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub fn run(
+pub(crate) fn run(
     strategy: &mut dyn BarStrategy,
     candles: &[Candle],
     instrument: &Instrument,
@@ -1018,7 +1019,7 @@ pub fn run(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn run_with_risk(
+fn run_with_risk(
     strategy: &mut dyn BarStrategy,
     candles: &[Candle],
     instrument: &Instrument,
@@ -1061,16 +1062,25 @@ pub fn run_with_risk(
     })
 }
 
-pub fn backtest_strategy(
+pub(crate) fn backtest_strategy(
     spec: &Strategy,
     candles: &[Candle],
     cfg: &BacktestConfig,
 ) -> Result<BacktestResult, BacktestError> {
+    run_rules_strategy(spec, candles, cfg, None).map(|outcome| outcome.result)
+}
+
+fn run_rules_strategy(
+    spec: &Strategy,
+    candles: &[Candle],
+    cfg: &BacktestConfig,
+    risk: Option<RiskLimits>,
+) -> Result<RiskOutcome, BacktestError> {
     spec.validate()?;
     let (instrument, sizing, bracket, session, run_cfg) =
         crate::strategy::rules_v2_setup(spec, cfg)?;
     let mut strategy = crate::strategy::RulesStrategy::new(spec);
-    run(
+    run_with_risk(
         &mut strategy,
         candles,
         &instrument,
@@ -1078,6 +1088,7 @@ pub fn backtest_strategy(
         &bracket,
         &session,
         &run_cfg,
+        risk,
     )
 }
 
@@ -1107,7 +1118,7 @@ impl BarStrategy for ActiveWindowStrategy<'_> {
 
 /// Run the shared simulator through a bounded history prefix while suppressing
 /// entries before `active_start`. The prefix still warms strategy indicators.
-pub fn backtest_strategy_window(
+pub(crate) fn backtest_strategy_window(
     spec: &Strategy,
     candles: &[Candle],
     cfg: &BacktestConfig,
@@ -1138,26 +1149,13 @@ pub fn backtest_strategy_window(
 
 /// `risk` is opt-in: `None` runs the same simulator with no caps and no risk
 /// state effects.
-pub fn backtest_strategy_with_risk(
+pub(crate) fn backtest_strategy_with_risk(
     spec: &Strategy,
     candles: &[Candle],
     cfg: &BacktestConfig,
     risk: Option<RiskLimits>,
 ) -> Result<RiskOutcome, BacktestError> {
-    spec.validate()?;
-    let (instrument, sizing, bracket, session, run_cfg) =
-        crate::strategy::rules_v2_setup(spec, cfg)?;
-    let mut strategy = crate::strategy::RulesStrategy::new(spec);
-    run_with_risk(
-        &mut strategy,
-        candles,
-        &instrument,
-        sizing,
-        &bracket,
-        &session,
-        &run_cfg,
-        risk,
-    )
+    run_rules_strategy(spec, candles, cfg, risk)
 }
 
 #[cfg(test)]
