@@ -14,72 +14,6 @@ pub enum ExitReason {
     Stopped,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[allow(dead_code)]
-pub enum OrderKind {
-    /// Fills at the next bar's open.
-    Market,
-    /// Rests until the bar trades through `price`.
-    Limit { price: f64 },
-    /// Triggers once the bar trades through `price`.
-    Stop { price: f64 },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[allow(dead_code)]
-pub struct EntryOrder {
-    pub side: Side,
-    pub kind: OrderKind,
-}
-
-/// Price at which `order` fills inside `bar`, or `None` while it rests.
-///
-/// A gap through the trigger fills at the open, which is the first price the
-/// order could actually have traded at. A limit that gaps in the trader's
-/// favour fills at the open, never at the older price.
-#[allow(dead_code)]
-pub fn fill_price(order: &EntryOrder, bar: &Candle) -> Option<f64> {
-    match (order.side, order.kind) {
-        (_, OrderKind::Market) => Some(bar.open),
-        (Side::Long, OrderKind::Limit { price }) => {
-            if bar.open <= price {
-                Some(bar.open)
-            } else if bar.low <= price {
-                Some(price)
-            } else {
-                None
-            }
-        }
-        (Side::Short, OrderKind::Limit { price }) => {
-            if bar.open >= price {
-                Some(bar.open)
-            } else if bar.high >= price {
-                Some(price)
-            } else {
-                None
-            }
-        }
-        (Side::Long, OrderKind::Stop { price }) => {
-            if bar.open >= price {
-                Some(bar.open)
-            } else if bar.high >= price {
-                Some(price)
-            } else {
-                None
-            }
-        }
-        (Side::Short, OrderKind::Stop { price }) => {
-            if bar.open <= price {
-                Some(bar.open)
-            } else if bar.low <= price {
-                Some(price)
-            } else {
-                None
-            }
-        }
-    }
-}
-
 /// Trailing stop state. The level ratchets one way only and the peak it
 /// follows is the best price the position has seen, not the current bar.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -108,17 +42,6 @@ impl Trail {
             level,
             prev_level: level,
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn peak(&self) -> f64 {
-        self.peak
-    }
-
-    /// Level measured from the entry price, before any ratchet.
-    #[allow(dead_code)]
-    pub fn base(&self) -> Option<f64> {
-        self.base
     }
 
     /// Current ratcheted level.
@@ -268,86 +191,6 @@ mod tests {
         }
     }
 
-    fn order(side: Side, kind: OrderKind) -> EntryOrder {
-        EntryOrder { side, kind }
-    }
-
-    #[test]
-    fn market_fills_at_the_open() {
-        let b = bar(100.0, 105.0, 95.0, 102.0);
-        assert_eq!(
-            fill_price(&order(Side::Long, OrderKind::Market), &b),
-            Some(100.0)
-        );
-        assert_eq!(
-            fill_price(&order(Side::Short, OrderKind::Market), &b),
-            Some(100.0)
-        );
-    }
-
-    #[test]
-    fn buy_limit_gapping_below_fills_at_the_open() {
-        let b = bar(96.0, 99.0, 95.0, 98.0);
-        let o = order(Side::Long, OrderKind::Limit { price: 97.0 });
-        assert_eq!(fill_price(&o, &b), Some(96.0));
-    }
-
-    #[test]
-    fn buy_limit_touched_intrabar_fills_at_the_limit() {
-        let b = bar(100.0, 101.0, 96.0, 99.0);
-        let o = order(Side::Long, OrderKind::Limit { price: 97.0 });
-        assert_eq!(fill_price(&o, &b), Some(97.0));
-    }
-
-    #[test]
-    fn buy_limit_above_the_low_rests() {
-        let b = bar(100.0, 101.0, 98.0, 99.0);
-        let o = order(Side::Long, OrderKind::Limit { price: 97.0 });
-        assert_eq!(fill_price(&o, &b), None);
-    }
-
-    #[test]
-    fn sell_limit_gapping_above_fills_at_the_open() {
-        let b = bar(104.0, 105.0, 102.0, 103.0);
-        let o = order(Side::Short, OrderKind::Limit { price: 103.0 });
-        assert_eq!(fill_price(&o, &b), Some(104.0));
-    }
-
-    #[test]
-    fn sell_limit_touched_intrabar_fills_at_the_limit() {
-        let b = bar(100.0, 104.0, 99.0, 101.0);
-        let o = order(Side::Short, OrderKind::Limit { price: 103.0 });
-        assert_eq!(fill_price(&o, &b), Some(103.0));
-    }
-
-    #[test]
-    fn buy_stop_gapping_above_fills_at_the_open() {
-        let b = bar(106.0, 108.0, 105.0, 107.0);
-        let o = order(Side::Long, OrderKind::Stop { price: 104.0 });
-        assert_eq!(fill_price(&o, &b), Some(106.0));
-    }
-
-    #[test]
-    fn buy_stop_touched_intrabar_fills_at_the_trigger() {
-        let b = bar(100.0, 105.0, 99.0, 104.0);
-        let o = order(Side::Long, OrderKind::Stop { price: 104.0 });
-        assert_eq!(fill_price(&o, &b), Some(104.0));
-    }
-
-    #[test]
-    fn sell_stop_gapping_below_fills_at_the_open() {
-        let b = bar(94.0, 95.0, 92.0, 93.0);
-        let o = order(Side::Short, OrderKind::Stop { price: 96.0 });
-        assert_eq!(fill_price(&o, &b), Some(94.0));
-    }
-
-    #[test]
-    fn sell_stop_untouched_rests() {
-        let b = bar(100.0, 101.0, 98.0, 99.0);
-        let o = order(Side::Short, OrderKind::Stop { price: 95.0 });
-        assert_eq!(fill_price(&o, &b), None);
-    }
-
     #[test]
     fn long_stop_touched_exits_at_the_stop() {
         let b = bar(100.0, 101.0, 97.0, 98.0);
@@ -392,7 +235,6 @@ mod tests {
     fn both_levels_one_bar_reports_a_ratcheted_trail_as_trailing() {
         let mut trail = Trail::new(Side::Long, 100.0, Some(10.0));
         trail.advance(Side::Long, &bar(100.0, 120.0, 99.0, 118.0));
-        assert_eq!(trail.base(), Some(90.0));
         assert_eq!(trail.level(), Some(108.0));
         // Fixed 95 is tighter than the entry-relative trail but looser than
         // the ratchet, and this bar touches both the ratchet and the target.
@@ -423,12 +265,10 @@ mod tests {
     fn long_trailing_ratchets_up_only() {
         let mut trail = Trail::new(Side::Long, 100.0, Some(10.0));
         assert_eq!(trail.level(), Some(90.0));
-        assert_eq!(trail.base(), Some(90.0));
         trail.advance(Side::Long, &bar(100.0, 120.0, 99.0, 118.0));
         assert_eq!(trail.level(), Some(108.0));
         trail.advance(Side::Long, &bar(110.0, 112.0, 105.0, 106.0));
         assert_eq!(trail.level(), Some(108.0));
-        assert_eq!(trail.base(), Some(90.0));
     }
 
     #[test]
@@ -439,7 +279,6 @@ mod tests {
         assert_eq!(trail.level(), Some(88.0));
         trail.advance(Side::Short, &bar(90.0, 95.0, 89.0, 94.0));
         assert_eq!(trail.level(), Some(88.0));
-        assert_eq!(trail.base(), Some(110.0));
     }
 
     #[test]
@@ -452,7 +291,6 @@ mod tests {
         trail.advance(Side::Long, &bar(118.0, 125.0, 117.0, 124.0));
         assert_eq!(trail.level(), Some(112.5));
         assert_eq!(trail.previous_level(), Some(108.0));
-        assert_eq!(trail.base(), Some(90.0));
         // Open 105 is under the 108 earlier bars reached but above the
         // entry-relative 90, so the ratchet is a gap and pays the open.
         let b = bar(105.0, 106.0, 104.0, 104.5);

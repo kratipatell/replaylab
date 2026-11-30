@@ -3060,7 +3060,7 @@ mod resume_tests {
             self.splits += 1;
             if let Some(pos) = &state.position {
                 self.mid_position += 1;
-                if pos.trail.peak() > pos.entry_raw && pos.trail.level() != pos.trail.base() {
+                if pos.peak > pos.entry_raw && pos.trail.level().is_some() {
                     self.ratcheted_trail += 1;
                 }
             }
