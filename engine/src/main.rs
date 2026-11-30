@@ -23,7 +23,7 @@ mod walk_forward;
 
 use std::sync::Arc;
 
-use crate::api::{app_with_limits, AppState, JobStore, Limits};
+use crate::api::{app_with_limits, AppState, Limits};
 use crate::config::Config;
 
 #[tokio::main]
@@ -76,21 +76,16 @@ async fn main() {
     let state = AppState {
         source,
         cache_dir: cfg.cache_dir.clone(),
-        jobs: Arc::new(JobStore::default()),
         db: Arc::new(db),
         admin_token: cfg.admin_token.clone(),
     };
     let router = match app_with_limits(
         state,
         &cfg.origins,
-        Limits::new(
-            cfg.backtest_per_min,
-            cfg.optimize_per_min,
-            cfg.max_optimizer_jobs,
-        )
-        .with_backtest_timeout(cfg.backtest_timeout_secs)
-        .with_demo_mode(cfg.demo_mode)
-        .with_prewarm_done(prewarm_done),
+        Limits::new(cfg.backtest_per_min, cfg.walk_forward_per_min)
+            .with_backtest_timeout(cfg.backtest_timeout_secs)
+            .with_demo_mode(cfg.demo_mode)
+            .with_prewarm_done(prewarm_done),
     ) {
         Ok(router) => router,
         Err(e) => {

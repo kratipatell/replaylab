@@ -14,7 +14,7 @@ every request used an explicit date range inside the cache.
 | `response-anchored.json` | Same request with `"mode": "anchored"`. |
 | `response-unstable.json` | Rolling with `objective: total_return` and SMA periods 5/10/14/20/26/30/40/60/100/200; parameter stability is `unstable: true`. |
 | `error-400.json` | `is_bars: 1400` on a 1500-candle range. Status 400, body `{"error": ...}`. |
-| `error-429.json` | Sixth request within one minute at the default `OPTIMIZE_RATE_PER_MIN=5`. Status 429 with a `retry-after` header. |
+| `error-429.json` | Sixth request within one minute at the default `WALK_FORWARD_RATE_PER_MIN=5`. Status 429 with a `retry-after` header. |
 
 To regenerate: start the engine with `CACHE_DIR` pointing at a copy of the
 cached candles and `DB_PATH` outside the repo, then POST the request bodies

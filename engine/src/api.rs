@@ -12,12 +12,11 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+        Arc,
     },
     time::Duration,
 };
@@ -37,8 +36,7 @@ const MAX_EQUITY_LIMIT: i64 = 5_000;
 #[derive(Clone)]
 pub struct Limits {
     pub backtest: Arc<RateLimiter>,
-    pub optimize: Arc<RateLimiter>,
-    pub max_optimizer_jobs: usize,
+    pub walk_forward: Arc<RateLimiter>,
     pub backtest_timeout: Duration,
     pub demo_mode: bool,
     pub prewarm_done: Arc<AtomicBool>,
@@ -53,11 +51,10 @@ impl Drop for CancelOnDrop {
 }
 
 impl Limits {
-    pub fn new(backtest_per_min: u32, optimize_per_min: u32, max_optimizer_jobs: usize) -> Self {
+    pub fn new(backtest_per_min: u32, walk_forward_per_min: u32) -> Self {
         Self {
             backtest: Arc::new(RateLimiter::per_minute(backtest_per_min)),
-            optimize: Arc::new(RateLimiter::per_minute(optimize_per_min)),
-            max_optimizer_jobs,
+            walk_forward: Arc::new(RateLimiter::per_minute(walk_forward_per_min)),
             backtest_timeout: Duration::from_secs(DEFAULT_BACKTEST_TIMEOUT_SECS),
             demo_mode: false,
             prewarm_done: Arc::new(AtomicBool::new(true)),
@@ -82,7 +79,7 @@ impl Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self::new(30, 5, 2)
+        Self::new(30, 5)
     }
 }
 
@@ -127,105 +124,9 @@ fn rate_limited(retry_after_secs: u64, msg: &str) -> Response {
 pub struct AppState {
     pub source: Arc<dyn crate::feeds::KlineSource + Send + Sync>,
     pub cache_dir: PathBuf,
-    pub jobs: Arc<JobStore>,
     pub db: Arc<crate::db::Db>,
     /// When unset, admin endpoints refuse every request rather than allow all.
     pub admin_token: Option<String>,
-}
-
-pub struct JobStore {
-    next_id: AtomicU64,
-    inner: RwLock<HashMap<String, Job>>,
-}
-
-impl Default for JobStore {
-    fn default() -> Self {
-        Self {
-            next_id: AtomicU64::new(1),
-            inner: RwLock::new(HashMap::new()),
-        }
-    }
-}
-
-impl JobStore {
-    // Admits at most `max_running` jobs that are still running, so the check
-    // and the insert cannot race.
-    fn try_insert_running(&self, max_running: usize, job: Job) -> bool {
-        let mut map = match self.inner.write() {
-            Ok(map) => map,
-            Err(_) => return false,
-        };
-        let running = map
-            .values()
-            .filter(|j| j.status == JobStatus::Running)
-            .count();
-        if running >= max_running {
-            return false;
-        }
-        map.insert(job.job_id.clone(), job);
-        true
-    }
-
-    fn update(&self, job_id: &str, f: impl FnOnce(&mut Job)) {
-        if let Ok(mut map) = self.inner.write() {
-            if let Some(job) = map.get_mut(job_id) {
-                f(job);
-            }
-        }
-    }
-
-    fn get(&self, job_id: &str) -> Option<Job> {
-        self.inner.read().ok()?.get(job_id).cloned()
-    }
-
-    fn summaries(&self) -> Vec<JobSummary> {
-        self.inner
-            .read()
-            .map(|map| map.values().map(JobSummary::from).collect())
-            .unwrap_or_default()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum JobStatus {
-    Running,
-    Completed,
-    Failed,
-    Cancelled,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct Job {
-    pub job_id: String,
-    pub status: JobStatus,
-    pub total_trials: usize,
-    pub completed_trials: usize,
-    pub objective: String,
-    pub validation: String,
-    pub results: Option<Vec<crate::optimizer::RankedTrial>>,
-    pub warnings: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct JobSummary {
-    job_id: String,
-    status: JobStatus,
-    total_trials: usize,
-    completed_trials: usize,
-}
-
-impl From<&Job> for JobSummary {
-    fn from(j: &Job) -> Self {
-        Self {
-            job_id: j.job_id.clone(),
-            status: j.status,
-            total_trials: j.total_trials,
-            completed_trials: j.completed_trials,
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -288,8 +189,6 @@ fn router_with_template_json(
         .route("/backtest", post(post_backtest))
         .route("/validate", post(post_validate))
         .route("/walk-forward", post(post_walk_forward))
-        .route("/optimize", post(post_optimize).get(list_optimize))
-        .route("/optimize/{job_id}", get(get_optimize))
         .route("/runs", get(list_runs))
         .route("/runs/{id}", get(get_run))
         .route("/agents", get(list_agents).post(post_agent))
@@ -359,13 +258,11 @@ fn route_label(path: &str) -> &'static str {
         "/backtest" => "/backtest",
         "/validate" => "/validate",
         "/walk-forward" => "/walk-forward",
-        "/optimize" => "/optimize",
         "/runs" => "/runs",
         "/agents" => "/agents",
         "/kill-switch" => "/kill-switch",
         "/kill-switch/clear" => "/kill-switch/clear",
         path if path.starts_with("/templates/") => "/templates/{id}",
-        path if path.starts_with("/optimize/") => "/optimize/{job_id}",
         path if path.starts_with("/runs/") => "/runs/{id}",
         path if path.starts_with("/agents/") && path.ends_with("/decisions") => {
             "/agents/{id}/decisions"
@@ -1070,10 +967,10 @@ async fn post_walk_forward(
     ClientIp(ip): ClientIp,
     body: Result<Json<crate::walk_forward::WalkForwardRequest>, JsonRejection>,
 ) -> Response {
-    if let Err(retry_after) = limits.optimize.check(&ip) {
+    if let Err(retry_after) = limits.walk_forward.check(&ip) {
         return rate_limited(
             retry_after,
-            "too many optimizer requests; try again shortly",
+            "too many walk-forward requests; try again shortly",
         );
     }
     let req = match body {
@@ -1163,191 +1060,6 @@ async fn post_walk_forward(
         Ok(Ok(Ok(report))) => report,
     };
     (StatusCode::OK, Json(report)).into_response()
-}
-
-async fn post_optimize(
-    State(state): State<AppState>,
-    Extension(limits): Extension<Arc<Limits>>,
-    ClientIp(ip): ClientIp,
-    body: Result<Json<crate::optimizer::OptimizeSpec>, JsonRejection>,
-) -> Response {
-    if let Err(retry_after) = limits.optimize.check(&ip) {
-        return rate_limited(retry_after, "too many optimize requests; try again shortly");
-    }
-    let req = match body {
-        Ok(Json(b)) => b,
-        Err(e) => return err_json(e.status(), e.to_string()).into_response(),
-    };
-    if let Err(e) = req.strategy.validate() {
-        return err_json(
-            StatusCode::BAD_REQUEST,
-            format!("invalid base strategy: {e}"),
-        )
-        .into_response();
-    }
-    let combos_len = match crate::optimizer::build_combos(&req) {
-        Ok(c) => c.len(),
-        Err(e) => return err_json(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-    };
-    let symbol = req.strategy.asset.clone();
-    let interval = req.strategy.timeframe.clone();
-    if let Err(e) = crate::feeds::validate_symbol(&symbol) {
-        return err_json(StatusCode::BAD_REQUEST, e.to_string()).into_response();
-    }
-    let step = match crate::feeds::interval_ms(&interval) {
-        Some(s) => s,
-        None => {
-            return err_json(
-                StatusCode::BAD_REQUEST,
-                format!("unknown interval: {interval}"),
-            )
-            .into_response();
-        }
-    };
-    if req.start_ms >= req.end_ms {
-        return err_json(
-            StatusCode::BAD_REQUEST,
-            "start_ms must be less than end_ms".to_string(),
-        )
-        .into_response();
-    }
-    if let Err(e) = check_range_limit(req.start_ms, req.end_ms, step) {
-        return err_json(StatusCode::BAD_REQUEST, e.to_string()).into_response();
-    }
-    let defaults = crate::backtest::BacktestConfig::default();
-    let fee_bps = req.fee_bps.unwrap_or(defaults.fee_bps);
-    let slippage_bps = req.slippage_bps.unwrap_or(defaults.slippage_bps);
-    if !(0.0..=1000.0).contains(&fee_bps) || !fee_bps.is_finite() {
-        return err_json(
-            StatusCode::BAD_REQUEST,
-            format!("fee_bps must be between 0 and 1000, got {fee_bps}"),
-        )
-        .into_response();
-    }
-    if !(0.0..=1000.0).contains(&slippage_bps) || !slippage_bps.is_finite() {
-        return err_json(
-            StatusCode::BAD_REQUEST,
-            format!("slippage_bps must be between 0 and 1000, got {slippage_bps}"),
-        )
-        .into_response();
-    }
-    let bars_per_year = match crate::stats::bars_per_year(&interval) {
-        Some(b) => b,
-        None => {
-            return err_json(
-                StatusCode::BAD_REQUEST,
-                format!("unknown timeframe: {interval}"),
-            )
-            .into_response();
-        }
-    };
-    let source = state.source.clone();
-    let cache_dir = state.cache_dir.clone();
-    let start = req.start_ms;
-    let end = req.end_ms;
-    let loaded = tokio::task::spawn_blocking(move || {
-        crate::feeds::load_or_fetch(&cache_dir, source.as_ref(), &symbol, &interval, start, end)
-    })
-    .await;
-    let candles = match loaded {
-        Err(e) => {
-            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-        }
-        Ok(Err(e)) => return err_json(StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
-        Ok(Ok(c)) => c,
-    };
-    if candles.is_empty() {
-        return err_json(StatusCode::BAD_REQUEST, "no candles in range".to_string())
-            .into_response();
-    }
-
-    let objective = req.objective.unwrap_or_default().as_str().to_string();
-    let job_id = format!("opt-{}", state.jobs.next_id.fetch_add(1, Ordering::SeqCst));
-    let job = Job {
-        job_id: job_id.clone(),
-        status: JobStatus::Running,
-        total_trials: combos_len,
-        completed_trials: 0,
-        objective,
-        validation: String::new(),
-        results: None,
-        warnings: Vec::new(),
-        error: None,
-    };
-    if !state
-        .jobs
-        .try_insert_running(limits.max_optimizer_jobs, job)
-    {
-        return err_json(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many optimizer jobs running",
-        )
-        .into_response();
-    }
-
-    let jobs = state.jobs.clone();
-    let reply_id = job_id.clone();
-    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let _cancel_on_drop = CancelOnDrop(cancelled.clone());
-    let worker = tokio::task::spawn_blocking(move || {
-        let cfg = crate::backtest::BacktestConfig {
-            fee_bps,
-            slippage_bps,
-        };
-        match crate::optimizer::sweep_cancellable(
-            &req,
-            &candles,
-            &cfg,
-            bars_per_year,
-            Some(&cancelled),
-        ) {
-            Ok(report) => jobs.update(&reply_id, |job| {
-                job.status = JobStatus::Completed;
-                job.completed_trials = report.total_trials;
-                job.validation = report.validation.clone();
-                job.results = Some(report.trials);
-                job.warnings = report.warnings;
-            }),
-            Err(crate::optimizer::OptimizerError::Cancelled) => {
-                jobs.update(&reply_id, |job| job.status = JobStatus::Cancelled)
-            }
-            Err(error) => jobs.update(&reply_id, |job| {
-                job.status = JobStatus::Failed;
-                job.error = Some(error.to_string());
-            }),
-        }
-    });
-    if let Err(error) = worker.await {
-        state.jobs.update(&job_id, |job| {
-            job.status = JobStatus::Failed;
-            job.error = Some(error.to_string());
-        });
-    }
-
-    (
-        StatusCode::ACCEPTED,
-        Json(serde_json::json!({
-            "job_id": job_id,
-            "status": JobStatus::Running,
-            "total_trials": combos_len,
-        })),
-    )
-        .into_response()
-}
-
-async fn get_optimize(State(state): State<AppState>, Path(job_id): Path<String>) -> Response {
-    match state.jobs.get(&job_id) {
-        Some(job) => (
-            StatusCode::OK,
-            Json(serde_json::to_value(job).unwrap_or_default()),
-        )
-            .into_response(),
-        None => err_json(StatusCode::NOT_FOUND, format!("unknown job: {job_id}")).into_response(),
-    }
-}
-
-async fn list_optimize(State(state): State<AppState>) -> impl IntoResponse {
-    Json(serde_json::json!({ "jobs": state.jobs.summaries() }))
 }
 
 async fn list_runs(State(state): State<AppState>) -> Response {
@@ -2480,7 +2192,6 @@ mod tests {
         AppState {
             source: Arc::new(FakeSource::new()),
             cache_dir: dir,
-            jobs: Arc::new(JobStore::default()),
             db: Arc::new(crate::db::Db::open_in_memory().expect("mem db")),
             admin_token: None,
         }
@@ -2913,12 +2624,8 @@ mod tests {
     async fn walk_forward_rejects_invalid_windows_lengths_and_evaluation_caps() {
         let dir = temp_dir("walk_forward_bad");
         let fake = FakeSource::new();
-        let router = app_with_limits(
-            test_state(dir.clone()),
-            DEFAULT_ORIGIN,
-            Limits::new(30, 30, 2),
-        )
-        .expect("router");
+        let router = app_with_limits(test_state(dir.clone()), DEFAULT_ORIGIN, Limits::new(30, 30))
+            .expect("router");
         let mut cases = Vec::new();
 
         let mut body = walk_forward_body(&fake);
@@ -2967,15 +2674,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn walk_forward_reuses_optimizer_rate_limit_and_returns_report() {
+    async fn walk_forward_rate_limit_blocks_excess_requests() {
         let dir = temp_dir("walk_forward_rate");
         let fake = FakeSource::new();
-        let router = app_with_limits(
-            test_state(dir.clone()),
-            DEFAULT_ORIGIN,
-            Limits::new(30, 1, 2),
-        )
-        .expect("router");
+        let router = app_with_limits(test_state(dir.clone()), DEFAULT_ORIGIN, Limits::new(30, 1))
+            .expect("router");
         let body = walk_forward_body(&fake);
         let first = router
             .clone()
@@ -3283,7 +2986,6 @@ mod tests {
         let state = AppState {
             source: Arc::new(FailingSource),
             cache_dir: dir.clone(),
-            jobs: Arc::new(JobStore::default()),
             db: Arc::new(crate::db::Db::open_in_memory().expect("mem db")),
             admin_token: None,
         };
@@ -3358,12 +3060,8 @@ mod tests {
     async fn backtest_rate_limit_blocks_over_limit_with_retry_after() {
         let dir = temp_dir("bt_rate_limit");
         let fake = FakeSource::new();
-        let router = app_with_limits(
-            test_state(dir.clone()),
-            DEFAULT_ORIGIN,
-            Limits::new(1, 5, 2),
-        )
-        .expect("router");
+        let router = app_with_limits(test_state(dir.clone()), DEFAULT_ORIGIN, Limits::new(1, 5))
+            .expect("router");
         let body = serde_json::json!({
             "strategy": valid_strategy(),
             "start_ms": fake.start(),
@@ -3408,282 +3106,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn job_store_admits_until_cap_then_frees_slots() {
-        fn job(id: &str) -> Job {
-            Job {
-                job_id: id.to_string(),
-                status: JobStatus::Running,
-                total_trials: 1,
-                completed_trials: 0,
-                objective: "score".to_string(),
-                validation: String::new(),
-                results: None,
-                warnings: Vec::new(),
-                error: None,
-            }
-        }
-        let store = JobStore::default();
-        assert!(store.try_insert_running(2, job("a")));
-        assert!(store.try_insert_running(2, job("b")));
-        assert!(!store.try_insert_running(2, job("c")));
-        store.update("a", |j| j.status = JobStatus::Failed);
-        assert!(store.try_insert_running(2, job("c")));
-        assert!(!store.try_insert_running(2, job("d")));
-    }
-
-    #[tokio::test]
-    async fn optimize_cap_rejects_when_no_job_slots() {
-        let dir = temp_dir("opt_no_slots");
-        let fake = FakeSource::new();
-        let router = app_with_limits(
-            test_state(dir.clone()),
-            DEFAULT_ORIGIN,
-            Limits::new(30, 5, 0),
-        )
-        .expect("router");
-        let res = router
-            .clone()
-            .oneshot(
-                Request::post("/optimize")
-                    .header("content-type", "application/json")
-                    .body(Body::from(optimize_body(&fake, 4).to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
-        let v = body_json(res).await;
-        assert_eq!(v["error"], "too many optimizer jobs running");
-        let res = router
-            .oneshot(Request::get("/optimize").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let v = body_json(res).await;
-        assert_eq!(v["jobs"].as_array().expect("jobs").len(), 0);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn dropped_optimizer_request_cancels_work_and_releases_job_capacity() {
-        fn job(id: &str) -> Job {
-            Job {
-                job_id: id.to_string(),
-                status: JobStatus::Running,
-                total_trials: 4,
-                completed_trials: 0,
-                objective: "sharpe".to_string(),
-                validation: String::new(),
-                results: None,
-                warnings: Vec::new(),
-                error: None,
-            }
-        }
-
-        let fake = FakeSource::new();
-        let spec: crate::optimizer::OptimizeSpec =
-            serde_json::from_value(optimize_body(&fake, 4)).expect("optimizer request");
-        let cfg = crate::backtest::BacktestConfig::default();
-        let store = JobStore::default();
-        assert!(store.try_insert_running(1, job("cancelled")));
-        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let request_guard = CancelOnDrop(cancelled.clone());
-        drop(request_guard);
-
-        assert!(matches!(
-            crate::optimizer::sweep_cancellable(
-                &spec,
-                &fake.data,
-                &cfg,
-                8_760.0,
-                Some(cancelled.as_ref()),
-            ),
-            Err(crate::optimizer::OptimizerError::Cancelled)
-        ));
-        store.update("cancelled", |job| job.status = JobStatus::Cancelled);
-        assert!(store.try_insert_running(1, job("retry")));
-
-        let retried = crate::optimizer::sweep(&spec, &fake.data, &cfg, 8_760.0)
-            .expect("identical request runs after cancellation");
-        assert_eq!(retried.total_trials, 4);
-    }
-
-    fn optimize_body(fake: &FakeSource, trials: usize) -> serde_json::Value {
-        serde_json::json!({
-            "strategy": valid_strategy(),
-            "start_ms": fake.start(),
-            "end_ms": fake.end(),
-            "search": {"method": "random", "trials": trials, "seed": 7},
-            "params": [
-                {"target": "entry.all.0.right", "kind": "float", "min": 95.0, "max": 105.0},
-                {"target": "stop_loss_pct", "kind": "float", "values": [1.0, 2.0]},
-            ],
-        })
-    }
-
-    async fn poll_job(router: &Router, job_id: &str) -> serde_json::Value {
-        for _ in 0..200 {
-            let res = router
-                .clone()
-                .oneshot(
-                    Request::get(format!("/optimize/{job_id}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(res.status(), StatusCode::OK);
-            let v = body_json(res).await;
-            if v["status"] == "completed" {
-                return v;
-            }
-            assert_ne!(v["status"], "failed", "job failed: {v}");
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        panic!("job {job_id} did not complete in time");
-    }
-
-    #[tokio::test]
-    async fn optimize_200_trial_sweep_returns_ranked_table() {
-        let dir = temp_dir("opt_200");
-        let fake = FakeSource::new();
-        let router = app(test_state(dir.clone()));
-        let res = router
-            .clone()
-            .oneshot(
-                Request::post("/optimize")
-                    .header("content-type", "application/json")
-                    .body(Body::from(optimize_body(&fake, 200).to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::ACCEPTED, "expected 202");
-        let created = body_json(res).await;
-        assert_eq!(created["total_trials"].as_u64().unwrap(), 200);
-        let job_id = created["job_id"].as_str().unwrap().to_string();
-
-        let job = poll_job(&router, &job_id).await;
-        let trials = job["results"].as_array().expect("ranked table");
-        assert_eq!(trials.len(), 200);
-        for (i, t) in trials.iter().enumerate() {
-            assert_eq!(t["rank"].as_u64().unwrap() as usize, i + 1);
-            assert!(t["in_sample"]["trades"].is_number(), "trial {i}");
-            assert!(t["out_of_sample"]["trades"].is_number(), "trial {i}");
-            assert!(t["score"].is_number(), "trial {i}");
-            assert!(t["params"]["entry.all.0.right"].is_number());
-        }
-        for w in trials.windows(2) {
-            let a = w[0]["score"].as_f64().unwrap();
-            let b = w[1]["score"].as_f64().unwrap();
-            assert!(a >= b, "ranked table must be score-descending");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn disconnecting_optimizer_request_cancels_job_and_allows_same_retry() {
-        let dir = temp_dir("opt_disconnect");
-        let state = test_state(dir.clone());
-        let jobs = state.jobs.clone();
-        let router =
-            app_with_limits(state, DEFAULT_ORIGIN, Limits::new(30, 30, 1)).expect("router");
-        let fake = FakeSource::new();
-        let body = optimize_body(&fake, crate::optimizer::MAX_TRIALS).to_string();
-        let first_body = body.clone();
-
-        let pending = tokio::spawn({
-            let router = router.clone();
-            async move {
-                router
-                    .oneshot(
-                        Request::post("/optimize")
-                            .header("content-type", "application/json")
-                            .body(Body::from(first_body))
-                            .expect("request"),
-                    )
-                    .await
-            }
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while jobs.get("opt-1").is_none() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("optimizer job admitted");
-        pending.abort();
-
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                if jobs
-                    .get("opt-1")
-                    .is_some_and(|job| job.status == JobStatus::Cancelled)
-                {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("cancelled worker should release its job slot");
-
-        let res = router
-            .oneshot(
-                Request::post("/optimize")
-                    .header("content-type", "application/json")
-                    .body(Body::from(body))
-                    .expect("retry request"),
-            )
-            .await
-            .expect("retry response");
-        assert_eq!(res.status(), StatusCode::ACCEPTED);
-        let retried = body_json(res).await;
-        assert_eq!(retried["total_trials"], crate::optimizer::MAX_TRIALS);
-        let retry_id = retried["job_id"].as_str().expect("retry job id");
-        assert_eq!(
-            jobs.get(retry_id).expect("retried job").status,
-            JobStatus::Completed
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn optimize_bad_target_is_400() {
-        let dir = temp_dir("opt_bad");
-        let fake = FakeSource::new();
-        let mut body = optimize_body(&fake, 4);
-        body["params"] = serde_json::json!([
-            {"target": "entry.all.9.right", "kind": "float", "values": [100.0]},
-        ]);
-        let res = app(test_state(dir.clone()))
-            .oneshot(
-                Request::post("/optimize")
-                    .header("content-type", "application/json")
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn optimize_unknown_job_is_404() {
-        let dir = temp_dir("opt_404");
-        let res = app(test_state(dir.clone()))
-            .oneshot(
-                Request::get("/optimize/opt-999999")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::NOT_FOUND);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3812,7 +3234,6 @@ mod tests {
                 data: candles.clone(),
             }),
             cache_dir: dir.clone(),
-            jobs: Arc::new(JobStore::default()),
             db: Arc::new(crate::db::Db::open_in_memory().expect("mem db")),
             admin_token: None,
         };
@@ -3869,7 +3290,6 @@ mod tests {
                 data: candles.clone(),
             }),
             cache_dir: dir.clone(),
-            jobs: Arc::new(JobStore::default()),
             db: Arc::new(crate::db::Db::open_in_memory().expect("mem db")),
             admin_token: None,
         };
@@ -3939,7 +3359,6 @@ mod tests {
                 data: candles.clone(),
             }),
             cache_dir: dir.clone(),
-            jobs: Arc::new(JobStore::default()),
             db: Arc::new(crate::db::Db::open_in_memory().expect("mem db")),
             admin_token: None,
         };
@@ -3964,7 +3383,6 @@ mod tests {
             let router = app(AppState {
                 source: state.source.clone(),
                 cache_dir: dir.clone(),
-                jobs: Arc::new(JobStore::default()),
                 db: Arc::new(crate::db::Db::open_in_memory().expect("mem db")),
                 admin_token: None,
             });
@@ -4178,7 +3596,6 @@ mod tests {
                 broken: "ETHUSDT",
             }),
             cache_dir: dir.clone(),
-            jobs: Arc::new(JobStore::default()),
             db: Arc::new(crate::db::Db::open_in_memory().expect("mem db")),
             admin_token: None,
         };
@@ -4214,12 +3631,8 @@ mod tests {
     async fn validate_charges_the_backtest_budget_per_market() {
         let dir = temp_dir("validate_rate_limit");
         let fake = FakeSource::new();
-        let router = app_with_limits(
-            test_state(dir.clone()),
-            DEFAULT_ORIGIN,
-            Limits::new(3, 5, 2),
-        )
-        .expect("router");
+        let router = app_with_limits(test_state(dir.clone()), DEFAULT_ORIGIN, Limits::new(3, 5))
+            .expect("router");
         let body = validate_body(valid_strategy(), fake.start(), fake.end());
         let request = || {
             Request::post("/validate")
@@ -4246,7 +3659,6 @@ mod tests {
                 data: candles.clone(),
             }),
             cache_dir: dir.clone(),
-            jobs: Arc::new(JobStore::default()),
             db: Arc::new(crate::db::Db::open_in_memory().expect("mem db")),
             admin_token: None,
         };
@@ -4499,7 +3911,6 @@ mod tests {
         let open_state = || AppState {
             source: Arc::new(FakeSource::new()),
             cache_dir: dir.clone(),
-            jobs: Arc::new(JobStore::default()),
             db: Arc::new(crate::db::Db::open(&db_path).expect("file db")),
             admin_token: Some("secret".to_string()),
         };
@@ -4862,7 +4273,6 @@ mod tests {
                 synchronize: synchronize.clone(),
             }),
             cache_dir: dir.clone(),
-            jobs: Arc::new(JobStore::default()),
             db: Arc::new(crate::db::Db::open_in_memory().expect("mem db")),
             admin_token: None,
         };

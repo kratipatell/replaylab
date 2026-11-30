@@ -100,8 +100,7 @@ use a `NEXT_PUBLIC_` prefix.
 | `DB_PATH` | Engine | `$CACHE_DIR/runs.db` | SQLite database path. |
 | `BINANCE_BASE_URL` | Engine | `https://api.binance.com` | Binance market-data endpoint. Use `https://data-api.binance.vision` when the default host is blocked. |
 | `BACKTEST_RATE_PER_MIN` | Engine | `30` | Backtest requests per minute per IP. |
-| `OPTIMIZE_RATE_PER_MIN` | Engine | `5` | Optimizer requests per minute per IP. |
-| `MAX_OPTIMIZER_JOBS` | Engine | `2` | Concurrent optimizer jobs. |
+| `WALK_FORWARD_RATE_PER_MIN` | Engine | `5` | Walk-forward requests per minute per IP. |
 | `BACKTEST_TIMEOUT_SECS` | Engine | `60` | Backtest/agent candle-load timeout; accepted range is 5–600. |
 | `ADMIN_TOKEN` | Engine | unset | Enables admin routes when set; send it in `x-admin-token`. Unset means fail closed. |
 | `DEMO_MODE` | Engine | `false` | Seeds three deterministic sample paper agents and rejects agent mutations. |

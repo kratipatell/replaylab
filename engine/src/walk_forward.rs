@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::backtest::BacktestConfig;
-use crate::optimizer::{self, Objective, OptimizeSpec, ParamSpec, SearchSpec};
+use crate::optimizer::{self, Objective, ParamSpec, ParameterSearchSpec, SearchSpec};
 use crate::stats::{self, Stats};
 use crate::strategy::Strategy;
 use crate::types::Candle;
@@ -143,16 +143,11 @@ pub struct WalkForwardReport {
     pub out_of_sample_stats: Stats,
 }
 
-fn optimize_spec(request: &WalkForwardRequest) -> OptimizeSpec {
-    OptimizeSpec {
+fn optimize_spec(request: &WalkForwardRequest) -> ParameterSearchSpec {
+    ParameterSearchSpec {
         strategy: request.strategy.clone(),
-        start_ms: request.start_ms,
-        end_ms: request.end_ms,
-        fee_bps: request.fee_bps,
-        slippage_bps: request.slippage_bps,
         params: request.params.clone(),
         search: request.search.clone(),
-        validation: None,
         objective: request.objective,
     }
 }

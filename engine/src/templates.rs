@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::optimizer::{self, OptimizeSpec, ParamKind, ParamSpec, SearchMethod, SearchSpec};
+use crate::optimizer::{self, ParamKind, ParamSpec, ParameterSearchSpec, SearchMethod, SearchSpec};
 use crate::strategy::Strategy;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,19 +137,14 @@ fn validate_grid(template: &StrategyTemplate) -> Result<(), TemplateCatalogError
             step: None,
         })
         .collect();
-    optimizer::build_combos(&OptimizeSpec {
+    optimizer::build_combos(&ParameterSearchSpec {
         strategy: template.strategy.clone(),
-        start_ms: 0,
-        end_ms: 1,
-        fee_bps: None,
-        slippage_bps: None,
         params,
         search: SearchSpec {
             method: SearchMethod::Grid,
             trials: None,
             seed: None,
         },
-        validation: None,
         objective: None,
     })
     .map(|_| ())

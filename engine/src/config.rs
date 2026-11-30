@@ -11,8 +11,7 @@ pub struct Config {
     pub base_url: Option<String>,
     pub origins: String,
     pub backtest_per_min: u32,
-    pub optimize_per_min: u32,
-    pub max_optimizer_jobs: usize,
+    pub walk_forward_per_min: u32,
     pub backtest_timeout_secs: u64,
     pub admin_token: Option<String>,
     pub demo_mode: bool,
@@ -133,8 +132,7 @@ impl Config {
             base_url,
             origins: origins_raw,
             backtest_per_min: parse_or(get("BACKTEST_RATE_PER_MIN"), 30),
-            optimize_per_min: parse_or(get("OPTIMIZE_RATE_PER_MIN"), 5),
-            max_optimizer_jobs: parse_or(get("MAX_OPTIMIZER_JOBS"), 2),
+            walk_forward_per_min: parse_or(get("WALK_FORWARD_RATE_PER_MIN"), 5),
             backtest_timeout_secs: parse_u64_in(get("BACKTEST_TIMEOUT_SECS"), 60, 5, 600),
             admin_token,
             demo_mode: parse_bool(get("DEMO_MODE"), false),
@@ -166,8 +164,7 @@ mod tests {
         assert_eq!(cfg.base_url, None);
         assert_eq!(cfg.origins, "http://localhost:3000");
         assert_eq!(cfg.backtest_per_min, 30);
-        assert_eq!(cfg.optimize_per_min, 5);
-        assert_eq!(cfg.max_optimizer_jobs, 2);
+        assert_eq!(cfg.walk_forward_per_min, 5);
         assert_eq!(cfg.admin_token, None);
         assert!(!cfg.demo_mode);
         assert!(cfg.prewarm.is_empty());
@@ -183,8 +180,7 @@ mod tests {
             ("BINANCE_BASE_URL", "https://mirror.example"),
             ("ALLOWED_ORIGINS", "http://a.example, https://b.example"),
             ("BACKTEST_RATE_PER_MIN", "7"),
-            ("OPTIMIZE_RATE_PER_MIN", "3"),
-            ("MAX_OPTIMIZER_JOBS", "4"),
+            ("WALK_FORWARD_RATE_PER_MIN", "3"),
             ("ADMIN_TOKEN", "s3cret"),
             ("DEMO_MODE", "true"),
         ]))
@@ -196,8 +192,7 @@ mod tests {
         assert_eq!(cfg.base_url.as_deref(), Some("https://mirror.example"));
         assert_eq!(cfg.origins, "http://a.example, https://b.example");
         assert_eq!(cfg.backtest_per_min, 7);
-        assert_eq!(cfg.optimize_per_min, 3);
-        assert_eq!(cfg.max_optimizer_jobs, 4);
+        assert_eq!(cfg.walk_forward_per_min, 3);
         assert_eq!(cfg.admin_token.as_deref(), Some("s3cret"));
         assert!(cfg.demo_mode);
     }
@@ -314,11 +309,11 @@ mod tests {
         let cfg = Config::from_lookup(lookup(&[
             ("PORT", "abc"),
             ("BACKTEST_RATE_PER_MIN", "-3"),
-            ("MAX_OPTIMIZER_JOBS", "many"),
+            ("WALK_FORWARD_RATE_PER_MIN", "many"),
         ]))
         .expect("defaults");
         assert_eq!(cfg.port, 8080);
         assert_eq!(cfg.backtest_per_min, 30);
-        assert_eq!(cfg.max_optimizer_jobs, 2);
+        assert_eq!(cfg.walk_forward_per_min, 5);
     }
 }
