@@ -5,7 +5,6 @@ mod config;
 mod db;
 mod demo;
 mod feeds;
-mod indicators;
 mod instrument;
 mod optimizer;
 mod orders;
