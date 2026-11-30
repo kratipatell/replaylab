@@ -134,8 +134,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS runs (
     stats TEXT NOT NULL,
     metrics TEXT NOT NULL,
     equity_curve TEXT NOT NULL,
-    trades TEXT NOT NULL,
-    owner_id TEXT NOT NULL DEFAULT 'local'
+    trades TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS agents (
     id TEXT PRIMARY KEY,
@@ -152,7 +151,6 @@ CREATE TABLE IF NOT EXISTS agents (
     last_ts INTEGER,
     snapshot TEXT,
     last_error TEXT,
-    owner_id TEXT NOT NULL DEFAULT 'local',
     risk TEXT NOT NULL DEFAULT '',
     kill_switch INTEGER NOT NULL DEFAULT 0,
     is_sample INTEGER NOT NULL DEFAULT 0
@@ -186,9 +184,6 @@ CREATE TABLE IF NOT EXISTS agent_equity (
     UNIQUE (agent_id, bar_ts)
 )";
 
-const ADD_OWNER_ID: &str = "ALTER TABLE runs ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'local'";
-const ADD_AGENTS_OWNER: &str =
-    "ALTER TABLE agents ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'local'";
 const ADD_AGENTS_EQUITY: &str =
     "ALTER TABLE agents ADD COLUMN initial_equity REAL NOT NULL DEFAULT 10000.0";
 const ADD_AGENTS_SNAPSHOT: &str = "ALTER TABLE agents ADD COLUMN snapshot TEXT";
@@ -339,8 +334,6 @@ impl Db {
     }
 
     fn migrate(conn: &Connection) -> Result<(), DbError> {
-        add_column(conn, "runs", "owner_id", ADD_OWNER_ID)?;
-        add_column(conn, "agents", "owner_id", ADD_AGENTS_OWNER)?;
         add_column(conn, "agents", "initial_equity", ADD_AGENTS_EQUITY)?;
         add_column(conn, "agents", "snapshot", ADD_AGENTS_SNAPSHOT)?;
         add_column(conn, "agents", "last_error", ADD_AGENTS_ERROR)?;
@@ -402,9 +395,8 @@ impl Db {
     ) -> Result<i64, DbError> {
         let conn = self.conn.lock().map_err(|e| DbError::Lock(e.to_string()))?;
         conn.execute(
-            // owner_id stays 'local' until accounts exist.
-            "INSERT INTO runs (created_at, symbol, interval, start_ms, end_ms, strategy, stats, metrics, equity_curve, trades, owner_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'local')",
+            "INSERT INTO runs (created_at, symbol, interval, start_ms, end_ms, strategy, stats, metrics, equity_curve, trades)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 now_secs(),
                 symbol,
@@ -513,10 +505,9 @@ impl Db {
             serde_json::to_string(risk).map_err(|e| DbError::CreateAgent(e.to_string()))?;
         let conn = self.conn.lock().map_err(|e| DbError::Lock(e.to_string()))?;
         conn.execute(
-            // owner_id stays 'local' until accounts exist.
             "INSERT INTO agents
-                (id, name, status, strategy, run_id, created_at, equity, initial_equity, owner_id, risk)
-             VALUES (?1, ?2, 'draft', ?3, ?4, ?5, ?6, ?6, 'local', ?7)",
+                (id, name, status, strategy, run_id, created_at, equity, initial_equity, risk)
+             VALUES (?1, ?2, 'draft', ?3, ?4, ?5, ?6, ?6, ?7)",
             params![
                 id,
                 name,
@@ -543,9 +534,9 @@ impl Db {
                 "INSERT OR IGNORE INTO agents
                     (id, name, status, strategy, run_id, created_at, started_at,
                      stopped_at, equity, initial_equity, last_price, last_ts,
-                     snapshot, owner_id, risk, kill_switch, is_sample)
+                     snapshot, risk, kill_switch, is_sample)
                  VALUES (?1, ?2, 'stopped', ?3, NULL, ?4, ?5, ?6, ?7, ?8,
-                         ?9, ?10, ?11, 'local', ?12, 0, 1)",
+                         ?9, ?10, ?11, ?12, 0, 1)",
                 params![
                     seed.id,
                     seed.name,
@@ -1444,6 +1435,16 @@ mod tests {
         assert_eq!(newest_equity, 30_003);
     }
 
+    fn temp_db_path(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir()
+            .join(format!("db_test_{}_{}_{}", name, std::process::id(), nanos))
+            .join("runs.db")
+    }
+
     const OLD_AGENTS_SCHEMA: &str = "CREATE TABLE agents (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -1539,84 +1540,6 @@ mod tests {
             "CREATE TABLE IF NOT EXISTS must not reset the flag"
         );
         drop(db);
-        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
-    }
-
-    const OLD_SCHEMA: &str = "CREATE TABLE runs (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        created_at INTEGER NOT NULL,
-        symbol TEXT NOT NULL,
-        interval TEXT NOT NULL,
-        start_ms INTEGER NOT NULL,
-        end_ms INTEGER NOT NULL,
-        strategy TEXT NOT NULL,
-        stats TEXT NOT NULL,
-        metrics TEXT NOT NULL,
-        equity_curve TEXT NOT NULL,
-        trades TEXT NOT NULL
-    )";
-
-    fn temp_db_path(name: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        std::env::temp_dir()
-            .join(format!("db_test_{}_{}_{}", name, std::process::id(), nanos))
-            .join("runs.db")
-    }
-
-    #[test]
-    fn migration_adds_owner_id_and_keeps_existing_rows() {
-        let path = temp_db_path("migrate");
-        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
-        {
-            let conn = Connection::open(&path).expect("open old");
-            conn.execute_batch(OLD_SCHEMA).expect("old schema");
-            conn.execute(
-                "INSERT INTO runs (created_at, symbol, interval, start_ms, end_ms, strategy, stats, metrics, equity_curve, trades)
-                 VALUES (1, 'BTCUSDT', '1h', 0, 1, '{}', '{}', '{}', '[]', '[]')",
-                [],
-            )
-            .expect("old row");
-        }
-        let db = Db::open(&path).expect("migrate");
-        {
-            let conn = db.conn.lock().expect("lock");
-            let owner: String = conn
-                .query_row("SELECT owner_id FROM runs WHERE id = 1", [], |r| r.get(0))
-                .expect("owner of old row");
-            assert_eq!(owner, "local");
-            let count: i64 = conn
-                .query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))
-                .expect("count");
-            assert_eq!(count, 1);
-        }
-        let id = db
-            .save_run(
-                "BTCUSDT",
-                "1h",
-                0,
-                1,
-                &serde_json::json!({}),
-                &serde_json::json!({}),
-                &serde_json::json!({}),
-                &serde_json::json!([]),
-                &serde_json::json!([]),
-            )
-            .expect("save");
-        {
-            let conn = db.conn.lock().expect("lock");
-            let owner: String = conn
-                .query_row("SELECT owner_id FROM runs WHERE id = ?1", [id], |r| {
-                    r.get(0)
-                })
-                .expect("owner of new row");
-            assert_eq!(owner, "local");
-        }
-        drop(db);
-        // Re-opening a migrated database must be a no-op.
-        let _ = Db::open(&path).expect("reopen");
         let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
 }
