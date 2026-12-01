@@ -1,144 +1,160 @@
 # Replaylab
 
-Replaylab is a strategy research workbench. Describe a rule-based trading idea,
-backtest it on historical market candles, and inspect its out-of-sample results.
-The same simulator powers paper agents, so strategy decisions and simulated
-fills use the same rules across testing and paper runs.
+A strategy validation lab for crypto trading rules, built in Rust. Write a
+rule-based strategy, backtest it on real Binance candles, and get a verdict on
+whether the result is believable: **holds**, **fragile**, **fails**, or
+**not enough data**. The same simulator then runs strategies forward as paper
+agents with hard risk limits.
 
-> Historical simulations are not promises of future performance or financial
-> advice.
+It is built to reject strategies, not to find them. Paper trading only, no live
+orders.
 
-## Screenshot
+<!-- Demo link, demo video and screenshots go here. -->
 
-<!-- Screenshot placeholder: add a current Test Lab or Paper Agents screenshot here. -->
+## Architecture
 
-## Run locally
-
-Prerequisites: Rust stable, Node.js 20+, and npm.
-
-1. Configure the engine:
-
-   ```sh
-   cp .env.example .env
-   set -a
-   . ./.env
-   set +a
-   ```
-
-2. Start the engine from the repository root:
-
-   ```sh
-   cargo run -p engine
-   ```
-
-   It listens on `http://127.0.0.1:8080` by default. Check
-   `http://127.0.0.1:8080/health`.
-
-3. In another terminal, configure and start the frontend:
-
-   ```sh
-   cd frontend
-   cp .env.example .env.local
-   npm ci
-   npm run dev
-   ```
-
-   Open `http://localhost:3000`. `NEXT_PUBLIC_API_URL` is the browser-visible
-   engine URL; set it to a URL the user's browser can reach.
-
-## Deploy
-
-### Engine container
-
-Build and run the engine image:
-
-```sh
-docker build -f Dockerfile -t replaylab-engine .
-docker volume create replaylab-data
-docker run -d --name replaylab-engine --restart unless-stopped \
-  -p 8080:8080 \
-  -v replaylab-data:/data \
-  --env-file .env \
-  -e HOST=0.0.0.0 \
-  -e CACHE_DIR=/data/cache \
-  -e DB_PATH=/data/runs.db \
-  replaylab-engine
+```
+Browser (Next.js)
+      |  JSON / HTTP
+      v
++--------------------+        +--------------------------+
+|  Engine (Axum)     | -----> |  Binance market data     |
+|                    |        |  (cached on disk)        |
+|  one shared        |        +--------------------------+
+|  simulator used by |
+|  - backtests       |        +--------------------------+
+|  - walk-forward    | -----> |  SQLite                  |
+|  - paper agents    |        |  runs, agents, decisions |
++--------------------+        |  and equity history      |
+                              +--------------------------+
 ```
 
-Set `ALLOWED_ORIGINS` to the exact HTTPS origin serving the frontend. Put the
-engine behind HTTPS using your hosting provider or reverse proxy, and set
-`NEXT_PUBLIC_API_URL` to that public engine URL. The engine exposes `/health`
-for container health checks; it reports the version, demo mode, and whether
-configured cache prewarming has completed.
+Two parts:
 
-The container defaults to `BINANCE_BASE_URL=https://api.binance.com`. If that
-host is blocked from your deployment network, set
-`BINANCE_BASE_URL=https://data-api.binance.vision`, Binance's market-data-only
-endpoint. `PREWARM` can start optional cache fills in the background during
-engine startup.
+- **engine/**: Rust HTTP API and simulator. Backtests, walk-forward validation and
+  paper agents all go through the same step function in `backtest.rs`.
+- **frontend/**: Next.js app (Test Lab, Agents, Check).
 
-Run **one engine instance only** for a given SQLite database and candle cache.
-SQLite is local-file storage and this deployment is not configured for
-multi-instance coordination. Keep `/data` on persistent storage.
+## Features
 
-### Frontend
+- **Realistic fills.** A signal is decided on a closed bar and filled at the next
+  bar's open. Fees and slippage are always on. Stop loss, take profit and trailing
+  stops are supported.
+- **Strategy rules.** Conditions over price, SMA, EMA and RSI with comparisons and
+  crossovers. Six templates to start from.
+- **Verdict.** In-sample vs out-of-sample split, minimum sample size and a
+  multi-symbol check. It says "not enough data" instead of guessing.
+- **Walk-forward validation.** Rolling or anchored windows. The optimizer only sees
+  each window's in-sample candles. Reports a stitched out-of-sample equity curve,
+  an efficiency ratio and how much the chosen parameters move between windows.
+- **Analytics.** Underwater curve, drawdown duration and recovery, monthly returns.
+- **Paper agents.** Advance on newly closed candles and resume exactly from a
+  snapshot. Risk limits (position size, daily loss, drawdown) halt an agent and
+  flatten its position. An admin kill switch halts all agents. Every decision and
+  equity point is logged.
+- **Check (optional).** An LLM turns a written strategy claim into rules. Its output
+  is validated strictly before anything runs. Needs a Gemini key.
 
-Deploy `frontend/` to a Node-capable host. Provide the environment values below
-to the frontend build/runtime. `NEXT_PUBLIC_API_URL` is inlined into browser
-JavaScript at build time and is only a URL, never a credential. Keep
-`GEMINI_API_KEY` server-side; it is used by the Check API route and must not
-use a `NEXT_PUBLIC_` prefix.
+## Tech Stack
 
-## Environment variables
+| Layer | Technology |
+|---|---|
+| Engine | Rust, Axum |
+| Storage | SQLite, on-disk candle cache |
+| Market data | Binance public API |
+| Frontend | Next.js, React, TypeScript |
+| Tests | cargo test, Vitest |
+| Optional | Gemini (Check page), Docker |
 
-| Variable | Component | Default | Purpose |
-|---|---|---:|---|
-| `HOST` | Engine | `127.0.0.1` | Listen IP; use `0.0.0.0` in a container. |
-| `PORT` | Engine | `8080` | Listen port. |
-| `ALLOWED_ORIGINS` | Engine | `http://localhost:3000` | Comma-separated, explicit browser origins. Wildcards are rejected. |
-| `CLIENT_IP_HEADER` | Engine | unset | Optional trusted-proxy IP header for rate limits. Fly sets `Fly-Client-IP`; unset uses the peer address. Only configure a header your proxy overwrites. |
-| `CACHE_DIR` | Engine | `.cache` | Candle cache directory. |
-| `DB_PATH` | Engine | `$CACHE_DIR/runs.db` | SQLite database path. |
-| `BINANCE_BASE_URL` | Engine | `https://api.binance.com` | Binance market-data endpoint. Use `https://data-api.binance.vision` when the default host is blocked. |
-| `BACKTEST_RATE_PER_MIN` | Engine | `30` | Backtest requests per minute per IP. |
-| `WALK_FORWARD_RATE_PER_MIN` | Engine | `5` | Walk-forward requests per minute per IP. |
-| `BACKTEST_TIMEOUT_SECS` | Engine | `60` | Backtest/agent candle-load timeout. Invalid or out-of-range values fall back to `60`; valid values are 5–600 seconds. |
-| `ADMIN_TOKEN` | Engine | unset | Enables admin routes when set; send it in `x-admin-token`. Unset means fail closed. |
-| `DEMO_MODE` | Engine | `false` | Seeds three deterministic sample paper agents and rejects agent mutations. |
-| `PREWARM` | Engine | unset | Optional comma-separated `SYMBOL:interval:years` cache requests, e.g. `BTCUSDT:1h:5`. Runs in the background; each entry is capped at 100,000 candles. |
-| `NEXT_PUBLIC_API_URL` | Frontend | `http://127.0.0.1:8080` | Public engine base URL used by browser requests; baked in at build time. |
-| `GEMINI_API_KEY` | Frontend server | unset | Google AI Studio credential for Check. Keep server-side only. |
-| `GEMINI_MODEL` | Frontend server | unset | Gemini model identifier. |
-| `CHECK_API_ENABLED` | Frontend server | `false` | Enables the public Check route's paid Gemini calls. Set `true` explicitly, including in demo deployments. |
-| `CHECK_DAILY_LIMIT` | Frontend server | `20` | Check-page extractions per IP per day. |
+## Getting Started
 
-Copy `.env.example` and `frontend/.env.example` for documented local settings.
-Do not commit real credentials.
+Prerequisites: Rust (stable), Node.js 20+, npm.
 
-## Demo mode
+### 1. Run the engine
 
-Set `DEMO_MODE=true` on the engine to seed three example agents from a fixed
-synthetic candle fixture. Seeding is idempotent and stores simulated equity
-and decision history in SQLite. Agent data is readable, but create, start,
-stop, advance, reset, and kill-switch mutations return `403 Demo mode: agents
-are read-only`. Backtests, walk-forward runs, templates, and reads remain
-available under their normal limits.
+```sh
+cp .env.example .env
+set -a; . ./.env; set +a
+cargo run -p engine
+```
 
-The frontend Check route's third-party Gemini call is disabled unless
-`CHECK_API_ENABLED=true` is explicitly set on the frontend server.
+Listens on `http://127.0.0.1:8080`. Check `http://127.0.0.1:8080/health`.
 
-## Honest limitations
+### 2. Run the frontend
 
-- Replaylab is paper/simulation only; it does not place live orders or hold funds.
-- Market candles currently come from Binance only (or a configured compatible
-  mirror).
-- There are no user accounts or multi-tenant data isolation; SQLite data is
-  local to the engine instance.
-- Demo agents are deterministic examples on synthetic candles, not live
-  strategies or performance claims.
-- Backtests can be affected by data quality, fees, slippage, and assumptions.
-  A backtest result is not a promise of future profit.
+```sh
+cd frontend
+cp .env.example .env.local
+npm ci
+npm run dev
+```
 
-## Results walkthrough
+Open `http://localhost:3000`.
 
-_Reserved for the project owner to complete._
+### 3. Run the tests
+
+```sh
+cargo test --workspace
+cd frontend && npm test
+```
+
+## API
+
+| Route | Description |
+|---|---|
+| `GET /health` | Version, demo mode, cache prewarm status |
+| `GET /templates`, `GET /templates/{id}` | Strategy templates |
+| `POST /backtest` | Backtest one strategy and get a verdict |
+| `POST /walk-forward` | Walk-forward validation |
+| `POST /agents` | Create a paper agent |
+| `POST /agents/{id}/start`, `/stop`, `/advance` | Control an agent |
+| `GET /agents/{id}/decisions` | Decision log (cursor paged) |
+| `GET /agents/{id}/equity` | Equity history |
+| `POST /kill-switch`, `/kill-switch/clear`, `/agents/{id}/reset` | Admin only |
+
+Admin routes need an `x-admin-token` header and return 503 when `ADMIN_TOKEN` is
+not set. Request shapes are in `engine/src/api.rs`. Real example responses are in
+`frontend/lib/__fixtures__/`.
+
+```
+GET /health
+{ "demo_mode": true, "prewarm_done": true, "status": "ok", "version": "0.1.0" }
+```
+
+## Environment Variables
+
+The main settings. See `.env.example` for the rest.
+
+| Variable | Default | Description |
+|---|---|---|
+| `HOST` | `127.0.0.1` | Listen address. Use `0.0.0.0` in a container. |
+| `PORT` | `8080` | Engine listen port |
+| `ALLOWED_ORIGINS` | `http://localhost:3000` | Browser origins allowed to call the engine. No wildcards. |
+| `BINANCE_BASE_URL` | `https://api.binance.com` | Use `https://data-api.binance.vision` if the default is blocked |
+| `DEMO_MODE` | `false` | Seeds three sample agents and makes agents read-only |
+| `ADMIN_TOKEN` | unset | Enables admin routes |
+| `CLIENT_IP_HEADER` | unset | Trusted proxy header used for rate limits. Unset uses the peer address. |
+| `NEXT_PUBLIC_API_URL` | `http://127.0.0.1:8080` | Engine URL used by the browser (frontend, build time) |
+| `CHECK_API_ENABLED` | `false` | Enables the Check page's Gemini calls (needs `GEMINI_API_KEY`) |
+
+## Deploying
+
+The `Dockerfile` builds the engine. Run one instance only, since it uses a local
+SQLite file. Put `DB_PATH` and `CACHE_DIR` on a disk if data should survive
+restarts. Deploy `frontend/` to any Node host.
+
+## Limitations
+
+- Binance candles only, crypto only. Candle data means intrabar fills are
+  approximations.
+- The strategy builder is small: no breakout strategies, no ATR, no arithmetic
+  between indicators.
+- Verdict thresholds are practical heuristics. There is no correction for
+  searching many parameters.
+- Paper agents move forward only when asked. There is no scheduler.
+- No user accounts.
+- A backtest is not a promise of future results.
+
+## Results
+
+<!-- Write this yourself: one template on BTC and ETH, what the verdict said, and why. -->
