@@ -381,7 +381,8 @@ impl SimState {
         live: bool,
         mut events: Option<&mut Vec<DecisionEvent>>,
     ) -> Result<(), BacktestError> {
-        strategy.on_step(i, candles);
+        let visible_candles = &candles[..=i];
+        strategy.on_step(i, visible_candles);
         let bar = &candles[i];
         let next = candles.get(i + 1);
         if let Some(limit) = self.pending_halt_event.take() {
@@ -558,14 +559,14 @@ impl SimState {
 
         if live || next.is_some() {
             if self.position.is_some() {
-                if strategy.exit_on_bar(i, candles) {
+                if strategy.exit_on_bar(i, visible_candles) {
                     self.pending_exit = Some(ExitReason::Signal);
                 }
             } else if self.pending.is_none()
                 && !self.risk.is_halted()
                 && ctx.session.contains(bar.ts)
             {
-                if let Some(side) = strategy.on_bar(i, candles) {
+                if let Some(side) = strategy.on_bar(i, visible_candles) {
                     self.pending = Some(PendingEntry {
                         side,
                         sig_ts: bar.ts,
