@@ -4,6 +4,13 @@
 
 const BASE_URL =
   process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8080";
+export const ENGINE_WAKING_MESSAGE =
+  "The demo engine is waking up (this can take up to a minute on the free host)";
+
+const ENGINE_WAKE_TIMEOUT_MS = 90_000;
+const ENGINE_ATTEMPT_TIMEOUT_MS = 4_000;
+const INITIAL_RETRY_DELAY_MS = 1_000;
+const MAX_RETRY_DELAY_MS = 15_000;
 
 export type Side = "long" | "short";
 
@@ -438,8 +445,8 @@ export class ApiError extends Error {
   }
 }
 
-export function getHealth(): Promise<EngineHealth> {
-  return request<EngineHealth>("/health");
+export function getHealth(signal?: AbortSignal): Promise<EngineHealth> {
+  return request<EngineHealth>("/health", { signal });
 }
 
 async function readError(res: Response): Promise<string> {
@@ -528,9 +535,69 @@ export function getRun(id: number): Promise<SavedRun> {
   return request<SavedRun>(`/runs/${id}`);
 }
 
-export async function listAgents(): Promise<AgentSummary[]> {
-  const body = await request<{ agents: AgentSummary[] }>("/agents");
+export async function listAgents(signal?: AbortSignal): Promise<AgentSummary[]> {
+  const body = await request<{ agents: AgentSummary[] }>("/agents", { signal });
   return body.agents;
+}
+
+function engineUnavailable(error: unknown): boolean {
+  if (error instanceof ApiError) {
+    return error.status >= 500;
+  }
+  return (
+    error instanceof Error &&
+    error.message.startsWith("Could not reach the test engine at ")
+  );
+}
+
+export async function loadAgentWorkspace(
+  onWaking: () => void,
+): Promise<{ agents: AgentSummary[]; health: EngineHealth | null }> {
+  const deadline = Date.now() + ENGINE_WAKE_TIMEOUT_MS;
+  let delay = INITIAL_RETRY_DELAY_MS;
+  let lastError: unknown = new Error("The engine did not answer.");
+  let waking = false;
+
+  while (Date.now() < deadline) {
+    const remaining = deadline - Date.now();
+    const controller = new AbortController();
+    const timeout = setTimeout(
+      () => controller.abort(),
+      Math.min(ENGINE_ATTEMPT_TIMEOUT_MS, remaining),
+    );
+    const [agents, health] = await Promise.allSettled([
+      listAgents(controller.signal),
+      getHealth(controller.signal),
+    ]);
+    clearTimeout(timeout);
+
+    if (agents.status === "fulfilled") {
+      return {
+        agents: agents.value,
+        health: health.status === "fulfilled" ? health.value : null,
+      };
+    }
+
+    lastError = agents.reason;
+    if (!controller.signal.aborted && !engineUnavailable(lastError)) {
+      throw lastError;
+    }
+
+    const timeLeft = deadline - Date.now();
+    if (timeLeft <= 0) {
+      break;
+    }
+    if (!waking) {
+      waking = true;
+      onWaking();
+    }
+    await new Promise<void>((resolve) =>
+      setTimeout(resolve, Math.min(delay, timeLeft)),
+    );
+    delay = Math.min(delay * 2, MAX_RETRY_DELAY_MS);
+  }
+
+  throw lastError;
 }
 
 export function createAgent(body: CreateAgentRequest): Promise<AgentDetail> {

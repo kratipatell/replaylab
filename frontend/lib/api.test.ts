@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
   createAgent,
+  ENGINE_WAKING_MESSAGE,
   getAgent,
   getHealth,
   getTemplate,
@@ -9,6 +10,7 @@ import {
   getAllAgentEquity,
   listTemplates,
   listAgents,
+  loadAgentWorkspace,
   postWalkForward,
   type WalkForwardRequest,
   type StrategyTemplate,
@@ -35,6 +37,7 @@ function stubFetch(implementation: typeof fetch): ReturnType<typeof vi.fn> {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -249,6 +252,38 @@ describe("engine connectivity errors", () => {
     await expect(listAgents()).rejects.toThrow(
       /Could not reach the test engine at http:\/\/127\.0\.0\.1:8080\. Is it running\?/,
     );
+  });
+
+  it("shows the free-host wake message and retries with backoff", async () => {
+    vi.useFakeTimers();
+    const health = capturedHealth as {
+      status: "ok";
+      version: string;
+      demo_mode: boolean;
+      prewarm_done: boolean;
+    };
+    let agentAttempts = 0;
+    const fetchMock = stubFetch(async (input) => {
+      if (String(input).endsWith("/agents")) {
+        agentAttempts += 1;
+        if (agentAttempts === 1) {
+          throw new TypeError("Failed to fetch");
+        }
+        return jsonResponse({ agents: [] });
+      }
+      return jsonResponse(health);
+    });
+    const onWaking = vi.fn();
+    const loaded = loadAgentWorkspace(onWaking);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(loaded).resolves.toEqual({ agents: [], health });
+    expect(onWaking).toHaveBeenCalledOnce();
+    expect(ENGINE_WAKING_MESSAGE).toBe(
+      "The demo engine is waking up (this can take up to a minute on the free host)",
+    );
+    expect(agentAttempts).toBe(2);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 });
 

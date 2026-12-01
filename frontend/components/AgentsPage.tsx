@@ -8,8 +8,8 @@ import { AgentSampleBadge, AgentStatusBadge, DemoModeBanner } from "./AgentStatu
 import {
   createAgent,
   getAgent,
-  getHealth,
-  listAgents,
+  loadAgentWorkspace,
+  ENGINE_WAKING_MESSAGE,
   type AgentSummary,
   type HaltLimit,
   type Strategy,
@@ -29,6 +29,7 @@ export default function AgentsPage() {
   const [rows, setRows] = useState<AgentListRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [engineWaking, setEngineWaking] = useState(false);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [demoMode, setDemoMode] = useState<boolean | null>(null);
@@ -36,18 +37,13 @@ export default function AgentsPage() {
   const refresh = useCallback(async (): Promise<void> => {
     setLoading(true);
     setLoadError(null);
+    setEngineWaking(false);
     try {
-      const [summariesResult, healthResult] = await Promise.allSettled([
-        listAgents(),
-        getHealth(),
-      ]);
-      setDemoMode(
-        healthResult.status === "fulfilled" ? healthResult.value.demo_mode : null,
+      const { agents: summaries, health } = await loadAgentWorkspace(() =>
+        setEngineWaking(true),
       );
-      if (summariesResult.status === "rejected") {
-        throw summariesResult.reason;
-      }
-      const summaries = summariesResult.value;
+      setEngineWaking(false);
+      setDemoMode(health?.demo_mode ?? null);
       const loaded = await Promise.all(
         summaries.map(async (summary): Promise<AgentListRow> => {
           try {
@@ -73,6 +69,7 @@ export default function AgentsPage() {
       setLoadError(error instanceof Error ? error.message : String(error));
       setRows([]);
     } finally {
+      setEngineWaking(false);
       setLoading(false);
     }
   }, []);
@@ -139,23 +136,32 @@ export default function AgentsPage() {
 
       <section className="flex flex-col gap-3" aria-labelledby="agent-list-heading">
         <h2 id="agent-list-heading" className="text-base font-semibold">Your agents</h2>
-        {loading && rows.length === 0 && (
+        {loading && rows.length === 0 && !engineWaking && (
           <div className="flex flex-col gap-2" aria-label="Loading agents" aria-busy="true">
             {[0, 1, 2].map((item) => (
               <div key={item} className="h-24 animate-pulse rounded border border-[var(--border)] bg-[var(--surface)]" />
             ))}
           </div>
         )}
-        {loadError !== null && (
-          <div role="alert" className="flex flex-col items-start gap-2 rounded border border-[var(--verdict-fails)] p-3 text-sm">
-            <p>Could not load agents: {loadError}</p>
-            <button
-              type="button"
-              onClick={() => void refresh()}
-              className="min-h-10 rounded border border-[var(--border)] px-3 py-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
-            >
-              Try again
-            </button>
+        {(engineWaking || loadError !== null) && (
+          <div
+            role={engineWaking ? "status" : "alert"}
+            className="flex flex-col items-start gap-2 rounded border border-[var(--verdict-fails)] p-3 text-sm"
+          >
+            <p>
+              {engineWaking
+                ? ENGINE_WAKING_MESSAGE
+                : `Could not load agents: ${loadError}`}
+            </p>
+            {loadError !== null && (
+              <button
+                type="button"
+                onClick={() => void refresh()}
+                className="min-h-10 rounded border border-[var(--border)] px-3 py-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+              >
+                Try again
+              </button>
+            )}
           </div>
         )}
         {!loading && loadError === null && rows.length === 0 && (

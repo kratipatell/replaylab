@@ -30,11 +30,10 @@ ENV HOST=0.0.0.0 \
     DB_PATH=/data/runs.db \
     BINANCE_BASE_URL=https://api.binance.com
 
-VOLUME ["/data"]
 EXPOSE 8080
 USER replaylab:replaylab
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD curl --fail --silent http://127.0.0.1:8080/health || exit 1
+    CMD curl --fail --silent "http://127.0.0.1:${PORT}/health" || exit 1
 
 ENTRYPOINT ["/usr/local/bin/engine"]
