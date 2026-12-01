@@ -68,7 +68,6 @@ pub enum AgentError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSnapshot {
     candles: Vec<Candle>,
-    #[serde(default)]
     candle_offset: usize,
     strategy: RulesStrategy,
     #[serde(serialize_with = "serialize_agent_simulator")]
@@ -245,14 +244,7 @@ impl AgentSnapshot {
     }
 
     pub fn from_json(text: &str) -> Result<AgentSnapshot, AgentError> {
-        let mut snapshot: AgentSnapshot =
-            serde_json::from_str(text).map_err(|e| AgentError::Snapshot(e.to_string()))?;
-        snapshot.simulator.restore_last_bar_equity();
-        snapshot
-            .strategy
-            .prime_indicators_if_missing(&snapshot.candles);
-        snapshot.prune_candles();
-        Ok(snapshot)
+        serde_json::from_str(text).map_err(|e| AgentError::Snapshot(e.to_string()))
     }
 
     pub fn equity(&self) -> f64 {
@@ -296,15 +288,6 @@ impl AgentSnapshot {
 
     pub fn position(&self) -> Option<PositionView> {
         self.simulator.position()
-    }
-
-    pub fn risk_limits(&self) -> Option<RiskLimits> {
-        self.simulator.risk_limits()
-    }
-
-    /// Rehydrate caps on a snapshot written before agents enforced risk.
-    pub fn set_risk_limits(&mut self, limits: RiskLimits) {
-        self.simulator.set_risk(limits);
     }
 
     #[cfg(test)]
@@ -829,42 +812,6 @@ mod tests {
     }
 
     #[test]
-    fn old_unpruned_indicator_snapshot_rebuilds_exact_continuation_state() {
-        let all = bars(&[
-            100.0, 101.0, 102.0, 99.0, 103.0, 97.0, 104.0, 100.0, 105.0, 98.0, 106.0, 99.0,
-        ]);
-        let strategy = sma_spec(3);
-        let cfg = BacktestConfig::default();
-        let original = AgentSnapshot::warm_up(&strategy, &all[..7], &cfg, 10_000.0, limits())
-            .expect("warm up");
-        let mut old_json: serde_json::Value =
-            serde_json::from_str(&original.to_json().expect("serialize")).expect("json");
-        old_json["candles"] = serde_json::to_value(&all[..7]).expect("full old candle history");
-        old_json
-            .as_object_mut()
-            .expect("snapshot")
-            .remove("candle_offset");
-        let stored_strategy = old_json["strategy"].as_object_mut().expect("strategy");
-        stored_strategy.remove("indicators");
-        stored_strategy.remove("last_prepared_ts");
-
-        let mut restored = AgentSnapshot::from_json(&old_json.to_string()).expect("old snapshot");
-        let mut reference = original.clone();
-        reference.candles = all[..7].to_vec();
-        reference.candle_offset = 0;
-        let resumed = restored.advance(&all[7..]).expect("restore continuation");
-        let unpruned = reference
-            .advance_unpruned(&all[7..])
-            .expect("reference continuation");
-
-        assert_eq!(restored.trades(), reference.trades());
-        assert_eq!(resumed.events, unpruned.events);
-        assert_eq!(resumed.equity_points, unpruned.equity_points);
-        assert_eq!(restored.equity(), reference.equity());
-        assert!(restored.candles.len() <= 4);
-    }
-
-    #[test]
     fn validate_new_rejects_bad_input() {
         let good = spec(100.0);
         assert!(matches!(
@@ -1026,33 +973,5 @@ mod tests {
         // Flat at the next open, so the fill price is that bar's open.
         assert_eq!(out.trades[0].exit_price, all[4].open);
         assert!(out.position.is_none());
-    }
-
-    #[test]
-    fn a_snapshot_from_before_risk_state_still_loads() {
-        let (agent, _) = agent_up_then_crash();
-        let mut value: serde_json::Value =
-            serde_json::from_str(&agent.to_json().expect("serialize")).expect("json");
-        let state = value
-            .get_mut("simulator")
-            .and_then(|s| s.get_mut("state"))
-            .expect("simulator state");
-        let state = state.as_object_mut().expect("state object");
-        state.remove("risk");
-        // Older snapshots stored the pending exit as a bare bool.
-        state.insert("pending_exit".to_string(), serde_json::Value::Bool(true));
-        value
-            .as_object_mut()
-            .expect("snapshot object")
-            .remove("candle_offset");
-        if let Some(strategy) = value.get_mut("strategy").and_then(|s| s.as_object_mut()) {
-            strategy.remove("indicators");
-            strategy.remove("last_prepared_ts");
-        }
-
-        let loaded = AgentSnapshot::from_json(&value.to_string()).expect("old snapshot loads");
-        assert_eq!(loaded.risk_state(), RiskState::default());
-        assert_eq!(loaded.halt(), None);
-        assert_eq!(loaded.simulator.risk_limits(), Some(limits()));
     }
 }

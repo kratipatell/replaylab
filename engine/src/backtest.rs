@@ -159,28 +159,6 @@ struct PendingEntry {
     sig_ts: i64,
 }
 
-/// A scheduled exit. New snapshots store the reason; older ones stored a bare
-/// bool, which still loads.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-enum PendingExit {
-    Reason(ExitReason),
-    Legacy(bool),
-}
-
-impl PendingExit {
-    fn is_set(self) -> bool {
-        !matches!(self, PendingExit::Legacy(false))
-    }
-
-    fn reason(self) -> ExitReason {
-        match self {
-            PendingExit::Reason(reason) => reason,
-            PendingExit::Legacy(_) => ExitReason::Signal,
-        }
-    }
-}
-
 struct SimCtx<'a> {
     instrument: &'a Instrument,
     cost_rate: f64,
@@ -197,17 +175,13 @@ struct SimState {
     equity: f64,
     position: Option<OpenPos>,
     pending: Option<PendingEntry>,
-    pending_exit: PendingExit,
+    pending_exit: Option<ExitReason>,
     trades: Vec<Trade>,
     #[serde(default)]
     equity_curve: Vec<f64>,
-    #[serde(default)]
     risk: RiskState,
-    #[serde(default)]
     last_bar_equity: Option<f64>,
-    #[serde(default)]
     pending_halt_event: Option<HaltLimit>,
-    #[serde(default)]
     pending_entry_blocked: bool,
 }
 
@@ -229,7 +203,7 @@ struct AgentSimStateSnapshot<'a> {
     equity: f64,
     position: &'a Option<OpenPos>,
     pending: &'a Option<PendingEntry>,
-    pending_exit: PendingExit,
+    pending_exit: Option<ExitReason>,
     trades: &'a [Trade],
     risk: RiskState,
     last_bar_equity: Option<f64>,
@@ -368,7 +342,7 @@ impl SimState {
             equity: initial_equity,
             position: None,
             pending: None,
-            pending_exit: PendingExit::Legacy(false),
+            pending_exit: None,
             trades: Vec::new(),
             equity_curve: Vec::with_capacity(n),
             risk: RiskState::starting(initial_equity),
@@ -382,7 +356,7 @@ impl SimState {
     fn flatten_for_halt(&mut self) -> bool {
         let blocked_entry = self.pending.take().is_some();
         if self.position.is_some() {
-            self.pending_exit = PendingExit::Reason(ExitReason::RiskHalt);
+            self.pending_exit = Some(ExitReason::RiskHalt);
         }
         blocked_entry
     }
@@ -436,10 +410,9 @@ impl SimState {
                 event(bar.ts, "entry_dropped", Some("blocked_by_halt".to_string()))
             });
         }
-        if self.pending_exit.is_set() {
+        if let Some(reason) = self.pending_exit.take() {
             if let Some(pos) = self.position.take() {
                 let raw_exit = bar.open;
-                let reason = self.pending_exit.reason();
                 let (after, trade) =
                     close_position(ctx, &pos, raw_exit, bar.ts, trade_idx, reason, self.equity);
                 self.equity = after;
@@ -455,7 +428,6 @@ impl SimState {
                     logged
                 });
             }
-            self.pending_exit = PendingExit::Legacy(false);
         }
         if self.position.is_none() {
             if let Some(entry) = self.pending.take() {
@@ -587,7 +559,7 @@ impl SimState {
         if live || next.is_some() {
             if self.position.is_some() {
                 if strategy.exit_on_bar(i, candles) {
-                    self.pending_exit = PendingExit::Reason(ExitReason::Signal);
+                    self.pending_exit = Some(ExitReason::Signal);
                 }
             } else if self.pending.is_none()
                 && !self.risk.is_halted()
@@ -706,7 +678,6 @@ pub struct Simulator {
     bracket: Bracket,
     session: SessionFilter,
     exit_at_session_end: bool,
-    #[serde(default)]
     risk: Option<RiskLimits>,
     state: SimState,
 }
@@ -870,7 +841,7 @@ impl Simulator {
 
     pub fn stop_at_close(&mut self, trade_idx: usize, bar: &Candle) -> Option<DecisionEvent> {
         self.state.pending = None;
-        self.state.pending_exit = PendingExit::Legacy(false);
+        self.state.pending_exit = None;
         let pos = self.state.position.take()?;
         let ctx = sim_ctx(
             &self.instrument,
@@ -927,12 +898,6 @@ impl Simulator {
             .unwrap_or(self.state.equity)
     }
 
-    pub fn restore_last_bar_equity(&mut self) {
-        if self.state.last_bar_equity.is_none() {
-            self.state.last_bar_equity = self.state.equity_curve.last().copied();
-        }
-    }
-
     pub fn trades(&self) -> &[Trade] {
         &self.state.trades
     }
@@ -960,15 +925,6 @@ impl Simulator {
             trades: self.state.trades,
             equity_curve: self.state.equity_curve,
         }
-    }
-
-    pub fn risk_limits(&self) -> Option<RiskLimits> {
-        self.risk
-    }
-
-    /// Rehydrate caps on a snapshot written before agents enforced risk.
-    pub fn set_risk(&mut self, limits: RiskLimits) {
-        self.risk = Some(limits);
     }
 
     #[cfg(test)]
@@ -3065,7 +3021,7 @@ mod resume_tests {
             if state.pending.is_some() {
                 self.pending_entry += 1;
             }
-            if state.pending_exit.is_set() {
+            if state.pending_exit.is_some() {
                 self.pending_exit += 1;
             }
         }

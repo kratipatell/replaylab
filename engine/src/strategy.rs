@@ -333,9 +333,7 @@ pub struct RulesStrategy {
     exit: Option<Rules>,
     armed: bool,
     was_open: bool,
-    #[serde(default)]
     indicators: Vec<IndicatorProgress>,
-    #[serde(default)]
     last_prepared_ts: Option<i64>,
 }
 
@@ -479,29 +477,6 @@ impl RulesStrategy {
             .map(|indicator| indicator.period)
             .max()
             .unwrap_or(1)
-    }
-
-    pub fn prime_indicators(&mut self, candles: &[Candle]) {
-        self.indicators = indicator_refs(&self.entry, self.exit.as_ref())
-            .into_iter()
-            .filter_map(|reference| match (reference.ind, reference.period) {
-                (IndicatorKind::Sma | IndicatorKind::Ema | IndicatorKind::Rsi, Some(period)) => {
-                    Some(IndicatorProgress::new(reference.ind, period))
-                }
-                _ => None,
-            })
-            .collect();
-        self.last_prepared_ts = None;
-        for candle in candles {
-            self.prepare(candle);
-        }
-    }
-
-    pub fn prime_indicators_if_missing(&mut self, candles: &[Candle]) {
-        if self.indicators.is_empty() && !indicator_refs(&self.entry, self.exit.as_ref()).is_empty()
-        {
-            self.prime_indicators(candles);
-        }
     }
 
     fn prepare(&mut self, candle: &Candle) {

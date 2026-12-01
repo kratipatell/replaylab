@@ -62,14 +62,6 @@ pub struct RiskState {
     halt: Option<HaltLimit>,
 }
 
-impl Default for RiskState {
-    fn default() -> Self {
-        // Only reached by a snapshot written before risk state existed; the
-        // first observed bar re-baselines it.
-        Self::starting(0.0)
-    }
-}
-
 impl RiskState {
     pub fn starting(equity: f64) -> Self {
         Self {

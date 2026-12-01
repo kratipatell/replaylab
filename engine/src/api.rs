@@ -1498,16 +1498,12 @@ async fn start_agent(
     // A stopped agent keeps its snapshot: start resumes it rather than
     // replaying history and rewriting decisions already taken.
     if let Some(text) = row.snapshot.as_deref() {
-        let mut snapshot = match crate::agent::AgentSnapshot::from_json(text) {
+        let snapshot = match crate::agent::AgentSnapshot::from_json(text) {
             Ok(snapshot) => snapshot,
             Err(e) => {
                 return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
             }
         };
-        // Snapshots written before agents enforced risk get the caps now.
-        if snapshot.risk_limits().is_none() {
-            snapshot.set_risk_limits(row.risk);
-        }
         let snapshot_json = match snapshot.to_json() {
             Ok(json) => json,
             Err(e) => {
@@ -1768,14 +1764,8 @@ async fn advance_agent(
             return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
         }
     };
-    // Keep the stored snapshot in step with the source of truth: caps added
-    // after this snapshot was written, and a kill switch flipped while the
-    // agent was stopped.
+    // A kill switch flipped while the agent was stopped must reach the snapshot.
     let mut reconciled = false;
-    if snapshot.risk_limits().is_none() {
-        snapshot.set_risk_limits(row.risk);
-        reconciled = true;
-    }
     if row.kill_switch && snapshot.halt() != Some(crate::risk::HaltLimit::KillSwitch) {
         snapshot.kill_switch();
         reconciled = true;
@@ -2071,11 +2061,7 @@ async fn reset_agent(
         )
         .into_response();
     }
-    let risk = row.risk;
     match update_snapshot(&state, &id, |snapshot| {
-        if snapshot.risk_limits().is_none() {
-            snapshot.set_risk_limits(risk);
-        }
         snapshot.reset_risk();
     }) {
         Ok(_) => {}

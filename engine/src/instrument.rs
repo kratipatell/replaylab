@@ -9,7 +9,6 @@ pub struct Instrument {
     pub point_value: f64,
     pub fee_bps: f64,
     pub slippage_bps: f64,
-    #[serde(default)]
     pub min_qty: f64,
 }
 
