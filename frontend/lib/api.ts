@@ -84,6 +84,7 @@ export interface EngineHealth {
   version: string;
   demo_mode: boolean;
   prewarm_done: boolean;
+  prewarm_error?: string | null;
 }
 
 export interface Stats {

@@ -2,20 +2,56 @@ use crate::types::Candle;
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
         Arc, Mutex,
     },
+    thread,
+    time::Duration,
 };
 
 pub const DEFAULT_BINANCE_BASE_URL: &str = "https://api.binance.com";
 const YEAR_MS: i64 = 365 * 24 * 60 * 60 * 1_000;
 static CACHE_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static BINANCE_BAN: RateLimitState = RateLimitState::new();
+static LAST_USED_WEIGHT_1M: AtomicU64 = AtomicU64::new(0);
+const PAGE_PAUSE_MS: u64 = 100;
+const USED_WEIGHT_SOFT_LIMIT: u64 = 600;
+const USED_WEIGHT_PAUSE_MS: u64 = 500;
+const DEFAULT_BAN_SECS: i64 = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PrewarmSpec {
     pub symbol: String,
     pub interval: String,
     pub years: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrewarmState {
+    pub done: Arc<AtomicBool>,
+    pub error: Arc<Mutex<Option<String>>>,
+}
+
+impl PrewarmState {
+    pub fn new(done: bool) -> Self {
+        Self {
+            done: Arc::new(AtomicBool::new(done)),
+            error: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    fn set_error(&self, message: String) {
+        if let Ok(mut error) = self.error.lock() {
+            if error.is_none() {
+                *error = Some(message);
+            }
+        }
+    }
 }
 
 pub fn base_host(base_url: &str) -> String {
@@ -61,8 +97,14 @@ pub enum FeedError {
     BadLow(usize, f64, f64),
     #[error("request failed: {0}")]
     Request(String),
-    #[error("HTTP {0}: {1}")]
-    Http(String, String),
+    #[error("HTTP {status}: {body}")]
+    Http {
+        status: String,
+        body: String,
+        retry_after: Option<String>,
+    },
+    #[error("market data is temporarily rate limited, retry after {0} UTC")]
+    RateLimited(String),
     #[error("failed to read response body: {0}")]
     BadBody(String),
     #[error("unknown interval: {0}")]
@@ -97,6 +139,116 @@ pub enum FeedError {
     BadDir(String),
     #[error("failed to lock cache writes: {0}")]
     CacheLock(String),
+}
+
+#[derive(Debug, Default)]
+pub struct RateLimitState {
+    until_ms: AtomicI64,
+}
+
+impl RateLimitState {
+    pub const fn new() -> Self {
+        Self {
+            until_ms: AtomicI64::new(0),
+        }
+    }
+
+    fn active_until(&self, now_ms: i64) -> Option<i64> {
+        let until = self.until_ms.load(Ordering::Acquire);
+        (now_ms < until).then_some(until)
+    }
+
+    fn extend(&self, until_ms: i64) -> i64 {
+        self.until_ms.fetch_max(until_ms, Ordering::AcqRel);
+        self.until_ms.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn set_until_ms(&self, until_ms: i64) {
+        self.until_ms.store(until_ms, Ordering::Release);
+    }
+}
+
+fn format_utc_hhmm(until_ms: i64) -> String {
+    let seconds_in_day = until_ms.div_euclid(1_000).rem_euclid(86_400);
+    format!(
+        "{:02}:{:02}",
+        seconds_in_day / 3_600,
+        (seconds_in_day % 3_600) / 60
+    )
+}
+
+fn ensure_not_rate_limited(state: &RateLimitState, now_ms: i64) -> Result<(), FeedError> {
+    match state.active_until(now_ms) {
+        Some(until) => Err(FeedError::RateLimited(format_utc_hhmm(until))),
+        None => Ok(()),
+    }
+}
+
+fn status_code(status: &str) -> Option<u16> {
+    status
+        .split_whitespace()
+        .next()
+        .and_then(|code| code.parse().ok())
+}
+
+fn first_integer(text: &str) -> Option<i64> {
+    text.split(|c: char| !c.is_ascii_digit())
+        .find(|part| !part.is_empty())
+        .and_then(|part| part.parse().ok())
+}
+
+fn ban_until_from_body(body: &str) -> Option<i64> {
+    let lowered = body.to_ascii_lowercase();
+    let after_until = lowered
+        .split_once("until")
+        .map(|(_, rest)| rest)
+        .unwrap_or(&lowered);
+    first_integer(after_until)
+}
+
+fn normalize_ban_time(value: i64, now_ms: i64, from_body: bool) -> i64 {
+    if value <= 0 {
+        return now_ms.saturating_add(DEFAULT_BAN_SECS.saturating_mul(1_000));
+    }
+    if from_body && value >= 1_000_000_000_000 {
+        value
+    } else if from_body && value >= 1_000_000_000 {
+        value.saturating_mul(1_000)
+    } else {
+        now_ms.saturating_add(value.saturating_mul(1_000))
+    }
+}
+
+fn ban_until_from_error(error: &FeedError, now_ms: i64) -> Option<i64> {
+    let FeedError::Http {
+        status,
+        body,
+        retry_after,
+    } = error
+    else {
+        return None;
+    };
+    if !matches!(status_code(status), Some(418 | 429)) {
+        return None;
+    }
+    let retry_seconds = retry_after.as_deref().and_then(first_integer);
+    match retry_seconds {
+        Some(seconds) => Some(normalize_ban_time(seconds, now_ms, false)),
+        None => ban_until_from_body(body).map(|value| normalize_ban_time(value, now_ms, true)),
+    }
+}
+
+fn record_ban(
+    error: FeedError,
+    state: &RateLimitState,
+    now_ms: i64,
+) -> Result<Vec<Candle>, FeedError> {
+    let Some(until) = ban_until_from_error(&error, now_ms) else {
+        return Err(error);
+    };
+    let effective_until = state.extend(until);
+    Err(FeedError::RateLimited(format_utc_hhmm(effective_until)))
 }
 
 pub fn interval_ms(interval: &str) -> Option<i64> {
@@ -274,6 +426,20 @@ impl Default for BinanceSource {
     }
 }
 
+fn used_weight_from_response(resp: &reqwest::blocking::Response) -> Option<u64> {
+    resp.headers()
+        .get("x-mbx-used-weight-1m")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+}
+
+fn pace_binance_request() {
+    if LAST_USED_WEIGHT_1M.load(Ordering::Acquire) >= USED_WEIGHT_SOFT_LIMIT {
+        thread::sleep(Duration::from_millis(USED_WEIGHT_PAUSE_MS));
+        LAST_USED_WEIGHT_1M.store(0, Ordering::Release);
+    }
+}
+
 impl KlineSource for BinanceSource {
     fn fetch(
         &self,
@@ -283,6 +449,8 @@ impl KlineSource for BinanceSource {
         end_ms: i64,
         limit: usize,
     ) -> Result<Vec<Candle>, FeedError> {
+        ensure_not_rate_limited(&BINANCE_BAN, now_ms())?;
+        pace_binance_request();
         let url = format!("{}/api/v3/klines", self.base_url.trim_end_matches('/'));
         let host = base_host(&self.base_url);
         let client = reqwest::blocking::Client::new();
@@ -301,10 +469,22 @@ impl KlineSource for BinanceSource {
                     "market data host {host} could not be reached; check BINANCE_BASE_URL"
                 ))
             })?;
+        if let Some(weight) = used_weight_from_response(&resp) {
+            LAST_USED_WEIGHT_1M.store(weight, Ordering::Release);
+        }
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().unwrap_or_default();
-            return Err(FeedError::Http(status.to_string(), body));
+            return Err(FeedError::Http {
+                status: status.as_u16().to_string(),
+                body,
+                retry_after,
+            });
         }
         let text = resp.text().map_err(|e| FeedError::BadBody(e.to_string()))?;
         parse_klines(&text)
@@ -320,24 +500,27 @@ pub fn fetch_range(
     end_ms: i64,
     page_limit: usize,
 ) -> Result<Vec<Candle>, FeedError> {
-    fetch_range_with_page_callback(
+    fetch_range_with_page_callback_with_state(
         source,
         symbol,
         interval,
         start_ms,
         end_ms,
         page_limit,
+        &BINANCE_BAN,
         |_| Ok(()),
     )
 }
 
-fn fetch_range_with_page_callback(
+#[allow(clippy::too_many_arguments)]
+fn fetch_range_with_page_callback_with_state(
     source: &dyn KlineSource,
     symbol: &str,
     interval: &str,
     start_ms: i64,
     end_ms: i64,
     page_limit: usize,
+    state: &RateLimitState,
     mut on_page: impl FnMut(&[Candle]) -> Result<(), FeedError>,
 ) -> Result<Vec<Candle>, FeedError> {
     validate_symbol(symbol)?;
@@ -349,7 +532,12 @@ fn fetch_range_with_page_callback(
     let mut all: Vec<Candle> = Vec::new();
     let mut next_start = start_ms;
     loop {
-        let page = source.fetch(symbol, interval, next_start, end_ms, page_limit)?;
+        let started_at = now_ms();
+        ensure_not_rate_limited(state, started_at)?;
+        let page = match source.fetch(symbol, interval, next_start, end_ms, page_limit) {
+            Ok(page) => page,
+            Err(error) => return record_ban(error, state, started_at),
+        };
         if page.is_empty() {
             break;
         }
@@ -371,6 +559,7 @@ fn fetch_range_with_page_callback(
         if all.len() > 1_000_000 {
             return Err(FeedError::TooMany);
         }
+        thread::sleep(Duration::from_millis(PAGE_PAUSE_MS));
     }
     let mut filtered: Vec<Candle> = all
         .into_iter()
@@ -521,6 +710,26 @@ pub fn load_or_fetch(
     start_ms: i64,
     end_ms: i64,
 ) -> Result<Vec<Candle>, FeedError> {
+    load_or_fetch_with_state(
+        cache_dir,
+        source,
+        symbol,
+        interval,
+        start_ms,
+        end_ms,
+        &BINANCE_BAN,
+    )
+}
+
+fn load_or_fetch_with_state(
+    cache_dir: &Path,
+    source: &dyn KlineSource,
+    symbol: &str,
+    interval: &str,
+    start_ms: i64,
+    end_ms: i64,
+    state: &RateLimitState,
+) -> Result<Vec<Candle>, FeedError> {
     validate_symbol(symbol)?;
     let step = interval_ms(interval).ok_or_else(|| FeedError::BadInterval(interval.to_string()))?;
     let start_ms = start_ms - start_ms.rem_euclid(step);
@@ -548,13 +757,14 @@ pub fn load_or_fetch(
         }
     }
     for (missing_start, missing_end) in missing_ranges(&cached, start_ms, effective_end, step) {
-        fetch_range_with_page_callback(
+        fetch_range_with_page_callback_with_state(
             source,
             symbol,
             interval,
             missing_start,
             missing_end,
             1000,
+            state,
             |page| persist_cache_page(&path, &mut cached, page, missing_start, missing_end),
         )?;
     }
@@ -586,14 +796,14 @@ pub fn spawn_prewarm(
     cache_dir: PathBuf,
     source: Arc<dyn KlineSource + Send + Sync>,
     specs: Vec<PrewarmSpec>,
-) -> Arc<AtomicBool> {
-    let done = Arc::new(AtomicBool::new(specs.is_empty()));
+) -> PrewarmState {
+    let state = PrewarmState::new(specs.is_empty());
     if specs.is_empty() {
-        return done;
+        return state;
     }
-    let task_done = done.clone();
+    let task_state = state.clone();
     drop(tokio::task::spawn_blocking(move || {
-        let mut succeeded = true;
+        let mut first_error = None;
         for spec in specs {
             match prewarm_cache(&cache_dir, source.as_ref(), &spec) {
                 Ok(count) => println!(
@@ -605,23 +815,26 @@ pub fn spawn_prewarm(
                         "candles": count,
                     })
                 ),
-                Err(error) => {
-                    succeeded = false;
-                    eprintln!(
-                        "{}",
-                        serde_json::json!({
-                            "event": "cache_prewarm_failed",
-                            "symbol": spec.symbol,
-                            "interval": spec.interval,
-                            "error": error.to_string(),
-                        })
-                    );
+                Err(error) if first_error.is_none() => {
+                    first_error = Some(format!("{} {}: {}", spec.symbol, spec.interval, error));
                 }
+                Err(_) => {}
             }
         }
-        task_done.store(succeeded, Ordering::Release);
+        let succeeded = first_error.is_none();
+        if let Some(message) = first_error {
+            task_state.set_error(message.clone());
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event": "cache_prewarm_failed",
+                    "error": message,
+                })
+            );
+        }
+        task_state.done.store(succeeded, Ordering::Release);
     }));
-    done
+    state
 }
 
 #[cfg(test)]
@@ -698,6 +911,58 @@ mod tests {
             let call = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
             if self.fail_on_call == Some(call) {
                 return Err(FeedError::Request("temporary page failure".to_string()));
+            }
+            Ok(self
+                .data
+                .iter()
+                .filter(|candle| candle.ts >= start_ms && candle.ts <= end_ms)
+                .take(limit)
+                .copied()
+                .collect())
+        }
+    }
+
+    struct BanSource {
+        data: Vec<Candle>,
+        calls: AtomicUsize,
+        status: &'static str,
+        body: &'static str,
+        retry_after: Option<&'static str>,
+    }
+
+    impl BanSource {
+        fn new(
+            data: Vec<Candle>,
+            status: &'static str,
+            body: &'static str,
+            retry_after: Option<&'static str>,
+        ) -> Self {
+            Self {
+                data,
+                calls: AtomicUsize::new(0),
+                status,
+                body,
+                retry_after,
+            }
+        }
+    }
+
+    impl KlineSource for BanSource {
+        fn fetch(
+            &self,
+            _symbol: &str,
+            _interval: &str,
+            start_ms: i64,
+            end_ms: i64,
+            limit: usize,
+        ) -> Result<Vec<Candle>, FeedError> {
+            let call = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if call == 1 {
+                return Err(FeedError::Http {
+                    status: self.status.to_string(),
+                    body: self.body.to_string(),
+                    retry_after: self.retry_after.map(str::to_string),
+                });
             }
             Ok(self
                 .data
@@ -928,6 +1193,94 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn ban_418_stops_fetches_and_resumes_after_ban() {
+        let state = RateLimitState::new();
+        let src = BanSource::new(
+            ten_1m_candles(),
+            "418",
+            "IP banned until 9999999999999.",
+            None,
+        );
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "marketdata_ban_418_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let first = load_or_fetch_with_state(&dir, &src, "BTCUSDT", "1m", 0, 9 * 60_000, &state)
+            .expect_err("418 must fail");
+        assert_eq!(src.calls.load(Ordering::Relaxed), 1);
+        assert!(first
+            .to_string()
+            .starts_with("market data is temporarily rate limited, retry after "));
+        assert!(first.to_string().ends_with(" UTC"));
+
+        let during_ban =
+            load_or_fetch_with_state(&dir, &src, "BTCUSDT", "1m", 0, 9 * 60_000, &state)
+                .expect_err("no calls during ban");
+        assert_eq!(src.calls.load(Ordering::Relaxed), 1);
+        assert!(during_ban
+            .to_string()
+            .starts_with("market data is temporarily rate limited"));
+
+        state.set_until_ms(now_ms() - 1);
+        let resumed = load_or_fetch_with_state(&dir, &src, "BTCUSDT", "1m", 0, 9 * 60_000, &state)
+            .expect("resumes after ban");
+        assert_eq!(resumed.len(), 10);
+        assert_eq!(src.calls.load(Ordering::Relaxed), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ban_429_uses_retry_after_and_does_not_retry_during_ban() {
+        let state = RateLimitState::new();
+        let src = BanSource::new(ten_1m_candles(), "429", "Too many requests", Some("120"));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "marketdata_ban_429_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let started = now_ms();
+
+        let first = load_or_fetch_with_state(&dir, &src, "BTCUSDT", "1m", 0, 9 * 60_000, &state)
+            .expect_err("429 must fail");
+        let expected = format_utc_hhmm(started + 120_000);
+        assert_eq!(
+            first.to_string(),
+            format!("market data is temporarily rate limited, retry after {expected} UTC")
+        );
+        assert!(state
+            .active_until(started + 119_000)
+            .is_some_and(|until| until >= started + 120_000));
+        assert_eq!(src.calls.load(Ordering::Relaxed), 1);
+
+        let during_ban =
+            load_or_fetch_with_state(&dir, &src, "BTCUSDT", "1m", 0, 9 * 60_000, &state)
+                .expect_err("no calls during ban");
+        assert!(during_ban
+            .to_string()
+            .starts_with("market data is temporarily rate limited"));
+        assert_eq!(src.calls.load(Ordering::Relaxed), 1);
+
+        state.set_until_ms(now_ms() - 1);
+        let resumed = load_or_fetch_with_state(&dir, &src, "BTCUSDT", "1m", 0, 9 * 60_000, &state)
+            .expect("resumes after ban");
+        assert_eq!(resumed.len(), 10);
+        assert_eq!(src.calls.load(Ordering::Relaxed), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn prewarm_runs_in_background_and_cache_hits_are_idempotent() {
         let step = 86_400_000_i64;
@@ -951,11 +1304,11 @@ mod tests {
             years: 1,
         };
 
-        let done = spawn_prewarm(dir.clone(), source_for_prewarm, vec![spec.clone()]);
-        assert!(!done.load(Ordering::Acquire));
+        let prewarm = spawn_prewarm(dir.clone(), source_for_prewarm, vec![spec.clone()]);
+        assert!(!prewarm.is_done());
         barrier.wait();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !done.load(Ordering::Acquire) {
+            while !prewarm.is_done() {
                 tokio::task::yield_now().await;
             }
         })

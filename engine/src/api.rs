@@ -16,7 +16,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -41,6 +41,7 @@ pub struct Limits {
     pub backtest_timeout: Duration,
     pub demo_mode: bool,
     pub prewarm_done: Arc<AtomicBool>,
+    pub prewarm_error: Arc<Mutex<Option<String>>>,
 }
 
 struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
@@ -60,6 +61,7 @@ impl Limits {
             backtest_timeout: Duration::from_secs(DEFAULT_BACKTEST_TIMEOUT_SECS),
             demo_mode: false,
             prewarm_done: Arc::new(AtomicBool::new(true)),
+            prewarm_error: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -81,6 +83,18 @@ impl Limits {
     pub fn with_prewarm_done(mut self, done: Arc<AtomicBool>) -> Self {
         self.prewarm_done = done;
         self
+    }
+
+    pub fn with_prewarm_error(mut self, error: Arc<Mutex<Option<String>>>) -> Self {
+        self.prewarm_error = error;
+        self
+    }
+
+    fn prewarm_error(&self) -> Option<String> {
+        self.prewarm_error
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 }
 
@@ -250,12 +264,16 @@ impl ApiFailure {
 }
 
 async fn health(Extension(limits): Extension<Arc<Limits>>) -> impl IntoResponse {
-    Json(serde_json::json!({
+    let mut body = serde_json::json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "demo_mode": limits.demo_mode,
         "prewarm_done": limits.prewarm_done.load(Ordering::Acquire),
-    }))
+    });
+    if let Some(error) = limits.prewarm_error() {
+        body["prewarm_error"] = serde_json::Value::String(error);
+    }
+    Json(body)
 }
 
 fn route_label(path: &str) -> &'static str {
@@ -435,7 +453,10 @@ async fn get_candles(
         Err(e) => {
             return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
         }
-        Ok(Err(e)) => return err_json(StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+        Ok(Err(e)) => {
+            let (status, message) = feed_failure(&e);
+            return err_json(status, message).into_response();
+        }
         Ok(Ok(c)) => c,
     };
     let gaps = crate::feeds::find_gaps(&candles, step);
@@ -504,13 +525,16 @@ struct BacktestParts {
 
 enum BacktestFailure {
     Upstream(String),
+    RateLimited(String),
     BadRequest(String),
 }
 
 impl BacktestFailure {
     fn reason(&self) -> &str {
         match self {
-            BacktestFailure::Upstream(msg) | BacktestFailure::BadRequest(msg) => msg,
+            BacktestFailure::Upstream(msg)
+            | BacktestFailure::RateLimited(msg)
+            | BacktestFailure::BadRequest(msg) => msg,
         }
     }
 
@@ -519,10 +543,29 @@ impl BacktestFailure {
             BacktestFailure::Upstream(msg) => {
                 err_json(StatusCode::BAD_GATEWAY, msg).into_response()
             }
+            BacktestFailure::RateLimited(msg) => {
+                err_json(StatusCode::SERVICE_UNAVAILABLE, msg).into_response()
+            }
             BacktestFailure::BadRequest(msg) => {
                 err_json(StatusCode::BAD_REQUEST, msg).into_response()
             }
         }
+    }
+}
+
+fn feed_failure(error: &crate::feeds::FeedError) -> (StatusCode, String) {
+    match error {
+        crate::feeds::FeedError::RateLimited(message) => {
+            (StatusCode::SERVICE_UNAVAILABLE, message.clone())
+        }
+        other => (StatusCode::BAD_GATEWAY, other.to_string()),
+    }
+}
+
+fn feed_failure_for_backtest(error: crate::feeds::FeedError) -> BacktestFailure {
+    match error {
+        crate::feeds::FeedError::RateLimited(message) => BacktestFailure::RateLimited(message),
+        other => BacktestFailure::Upstream(other.to_string()),
     }
 }
 
@@ -621,7 +664,7 @@ fn run_backtest(
     if let Some(fetch_complete) = fetch_complete {
         fetch_complete.store(true, Ordering::Release);
     }
-    let candles = loaded.map_err(|e| BacktestFailure::Upstream(e.to_string()))?;
+    let candles = loaded.map_err(feed_failure_for_backtest)?;
     if candles.is_empty() {
         return Err(BacktestFailure::BadRequest(
             "no candles in range".to_string(),
@@ -1034,7 +1077,7 @@ async fn post_walk_forward(
                 start,
                 end,
             )
-            .map_err(|error| BacktestFailure::Upstream(error.to_string()))?;
+            .map_err(feed_failure_for_backtest)?;
             worker_fetch_complete.store(true, Ordering::Release);
             if candles.is_empty() {
                 return Err(BacktestFailure::BadRequest(
@@ -1229,7 +1272,10 @@ async fn load_agent_candles(
             MARKET_DATA_LOADING,
         )),
         Ok(Err(join)) => Err(ApiFailure::internal(join.to_string())),
-        Ok(Ok(Err(e))) => Err(ApiFailure::new(StatusCode::BAD_GATEWAY, e.to_string())),
+        Ok(Ok(Err(e))) => {
+            let (status, message) = feed_failure(&e);
+            Err(ApiFailure::new(status, message))
+        }
         Ok(Ok(Ok(candles))) => Ok(candles),
     }
 }
@@ -2259,6 +2305,31 @@ mod tests {
         assert_eq!(body["status"], "ok");
         assert_eq!(body["demo_mode"], true);
         assert_eq!(body["prewarm_done"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn health_reports_prewarm_error_without_failing() {
+        let dir = temp_dir("health_prewarm_error");
+        let error = "BTCUSDT 1h: market data is temporarily rate limited, retry after 12:34 UTC";
+        let limits = Limits::default()
+            .with_prewarm_done(Arc::new(AtomicBool::new(false)))
+            .with_prewarm_error(Arc::new(Mutex::new(Some(error.to_string()))));
+        let response = app_with_limits(test_state(dir.clone()), DEFAULT_ORIGIN, limits)
+            .expect("router")
+            .oneshot(
+                Request::get("/health")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["prewarm_done"], false);
+        assert_eq!(body["prewarm_error"], error);
+        assert_eq!(body.as_object().map(serde_json::Map::len), Some(5));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

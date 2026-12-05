@@ -133,6 +133,7 @@ The main settings. See `.env.example` for the rest.
 | `BINANCE_BASE_URL` | `https://api.binance.com` | Use `https://data-api.binance.vision` if the default is blocked |
 | `DEMO_MODE` | `false` | Seeds three sample agents and makes agents read-only |
 | `ADMIN_TOKEN` | unset | Enables admin routes |
+| `PREWARM` | unset | Optional `SYMBOL:interval:years` cache warm-up. On shared hosts use a short range such as `BTCUSDT:1h:1`. |
 | `CLIENT_IP_HEADER` | unset | Trusted proxy header used for rate limits. Unset uses the peer address. |
 | `NEXT_PUBLIC_API_URL` | `http://127.0.0.1:8080` | Engine URL used by the browser (frontend, build time) |
 | `CHECK_API_ENABLED` | `false` | Enables the Check page's Gemini calls (needs `GEMINI_API_KEY`) |

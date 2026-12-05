@@ -70,8 +70,7 @@ async fn main() {
             }
         }
     }
-    let prewarm_done =
-        feeds::spawn_prewarm(cfg.cache_dir.clone(), source.clone(), cfg.prewarm.clone());
+    let prewarm = feeds::spawn_prewarm(cfg.cache_dir.clone(), source.clone(), cfg.prewarm.clone());
     let state = AppState {
         source,
         cache_dir: cfg.cache_dir.clone(),
@@ -85,7 +84,8 @@ async fn main() {
             .with_client_ip_header(cfg.client_ip_header)
             .with_backtest_timeout(cfg.backtest_timeout_secs)
             .with_demo_mode(cfg.demo_mode)
-            .with_prewarm_done(prewarm_done),
+            .with_prewarm_done(prewarm.done.clone())
+            .with_prewarm_error(prewarm.error.clone()),
     ) {
         Ok(router) => router,
         Err(e) => {
