@@ -14,6 +14,7 @@ rayon = "1.12.0"
 rand = "0.10.3"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 thiserror = "2"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

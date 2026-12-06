@@ -576,7 +576,7 @@ fn cache_path(cache_dir: &Path, symbol: &str, interval: &str) -> std::path::Path
     cache_dir.join(format!("{symbol}_{interval}.csv"))
 }
 
-fn read_cache_file(path: &Path) -> Result<Vec<Candle>, FeedError> {
+pub(crate) fn read_cache_file(path: &Path) -> Result<Vec<Candle>, FeedError> {
     let text = std::fs::read_to_string(path).map_err(|e| FeedError::BadRead(e.to_string()))?;
     let mut out = Vec::new();
     for (idx, line) in text.lines().enumerate() {
@@ -619,7 +619,7 @@ fn read_cache_file(path: &Path) -> Result<Vec<Candle>, FeedError> {
     Ok(out)
 }
 
-fn write_cache_file(path: &Path, candles: &[Candle]) -> Result<(), FeedError> {
+pub(crate) fn write_cache_file(path: &Path, candles: &[Candle]) -> Result<(), FeedError> {
     use std::fmt::Write as _;
     let mut text = String::from("ts,open,high,low,close\n");
     for c in candles {
@@ -650,7 +650,7 @@ fn write_cache_file(path: &Path, candles: &[Candle]) -> Result<(), FeedError> {
     Ok(())
 }
 
-fn normalize_candles(candles: &mut Vec<Candle>) {
+pub(crate) fn normalize_candles(candles: &mut Vec<Candle>) {
     candles.sort_by_key(|candle| candle.ts);
     candles.dedup_by_key(|candle| candle.ts);
 }
