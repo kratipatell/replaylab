@@ -5,11 +5,12 @@ COPY Cargo.toml Cargo.lock ./
 COPY engine/Cargo.toml ./engine/Cargo.toml
 RUN mkdir -p engine/src \
     && printf 'fn main() {}\n' > engine/src/main.rs \
-    && cargo build --release -p engine
+    && cargo build --release -p engine --bin engine
 
 COPY engine/src ./engine/src
 COPY engine/templates.json ./engine/templates.json
-RUN touch engine/src/main.rs && cargo build --release -p engine
+
+RUN touch engine/src/main.rs && cargo build --release -p engine --bin engine
 
 FROM debian:bookworm-slim AS runtime
 
@@ -22,13 +23,15 @@ RUN apt-get update \
     && chown -R replaylab:replaylab /data
 
 COPY --from=builder --chown=replaylab:replaylab /app/target/release/engine /usr/local/bin/engine
+COPY --chown=replaylab:replaylab engine/data /app/data
 
 # Override BINANCE_BASE_URL with https://data-api.binance.vision if api.binance.com is blocked.
 ENV HOST=0.0.0.0 \
     PORT=8080 \
     CACHE_DIR=/data/cache \
     DB_PATH=/data/runs.db \
-    BINANCE_BASE_URL=https://api.binance.com
+    BINANCE_BASE_URL=https://api.binance.com \
+    DATA_DIR=/app/data 
 
 EXPOSE 8080
 USER replaylab:replaylab
