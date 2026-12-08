@@ -144,6 +144,8 @@ fn rate_limited(retry_after_secs: u64, msg: &str) -> Response {
 pub struct AppState {
     pub source: Arc<dyn crate::feeds::KlineSource + Send + Sync>,
     pub cache_dir: PathBuf,
+    /// When set, candles come only from this directory and the source is never called.
+    pub bundled_dir: Option<PathBuf>,
     pub db: Arc<crate::db::Db>,
     /// When unset, admin endpoints refuse every request rather than allow all.
     pub admin_token: Option<String>,
@@ -436,17 +438,28 @@ async fn get_candles(
         )
         .into_response();
     }
-    if let Err(e) = check_range_limit(q.start, q.end, step) {
-        return err_json(StatusCode::BAD_REQUEST, e.to_string()).into_response();
+    if state.bundled_dir.is_none() {
+        if let Err(e) = check_range_limit(q.start, q.end, step) {
+            return err_json(StatusCode::BAD_REQUEST, e.to_string()).into_response();
+        }
     }
     let source = state.source.clone();
     let cache_dir = state.cache_dir.clone();
+    let bundled_dir = state.bundled_dir.clone();
     let symbol = q.symbol.clone();
     let interval = q.interval.clone();
     let start = q.start;
     let end = q.end;
     let loaded = tokio::task::spawn_blocking(move || {
-        crate::feeds::load_or_fetch(&cache_dir, source.as_ref(), &symbol, &interval, start, end)
+        crate::feeds::load_candles(
+            &cache_dir,
+            source.as_ref(),
+            bundled_dir.as_deref(),
+            &symbol,
+            &interval,
+            start,
+            end,
+        )
     })
     .await;
     let candles = match loaded {
@@ -558,6 +571,7 @@ fn feed_failure(error: &crate::feeds::FeedError) -> (StatusCode, String) {
         crate::feeds::FeedError::RateLimited(message) => {
             (StatusCode::SERVICE_UNAVAILABLE, message.clone())
         }
+        crate::feeds::FeedError::Bundled(message) => (StatusCode::BAD_REQUEST, message.clone()),
         other => (StatusCode::BAD_GATEWAY, other.to_string()),
     }
 }
@@ -565,6 +579,7 @@ fn feed_failure(error: &crate::feeds::FeedError) -> (StatusCode, String) {
 fn feed_failure_for_backtest(error: crate::feeds::FeedError) -> BacktestFailure {
     match error {
         crate::feeds::FeedError::RateLimited(message) => BacktestFailure::RateLimited(message),
+        crate::feeds::FeedError::Bundled(message) => BacktestFailure::BadRequest(message),
         other => BacktestFailure::Upstream(other.to_string()),
     }
 }
@@ -604,13 +619,16 @@ fn parse_sim_params(
     fee_bps: Option<f64>,
     slippage_bps: Option<f64>,
     split: Option<f64>,
+    bundled: bool,
 ) -> Result<SimParams, String> {
     let step = crate::feeds::interval_ms(interval)
         .ok_or_else(|| format!("unknown interval: {interval}"))?;
     if start_ms >= end_ms {
         return Err("start_ms must be less than end_ms".to_string());
     }
-    check_range_limit(start_ms, end_ms, step).map_err(|e| e.to_string())?;
+    if !bundled {
+        check_range_limit(start_ms, end_ms, step).map_err(|e| e.to_string())?;
+    }
     let defaults = crate::backtest::BacktestConfig::default();
     let fee_bps = fee_bps.unwrap_or(defaults.fee_bps);
     let slippage_bps = slippage_bps.unwrap_or(defaults.slippage_bps);
@@ -645,6 +663,7 @@ fn parse_sim_params(
 
 fn run_backtest(
     cache_dir: &std::path::Path,
+    bundled_dir: Option<&std::path::Path>,
     source: &dyn crate::feeds::KlineSource,
     strategy: &crate::strategy::Strategy,
     req: &SimRequest,
@@ -653,9 +672,10 @@ fn run_backtest(
     if let Some(fetch_complete) = fetch_complete {
         fetch_complete.store(false, Ordering::Release);
     }
-    let loaded = crate::feeds::load_or_fetch(
+    let loaded = crate::feeds::load_candles(
         cache_dir,
         source,
+        bundled_dir,
         &req.symbol,
         &req.interval,
         req.start,
@@ -731,6 +751,7 @@ fn run_backtest(
 
 fn run_validation(
     cache_dir: &std::path::Path,
+    bundled_dir: Option<&std::path::Path>,
     source: &dyn crate::feeds::KlineSource,
     strategy: &crate::strategy::Strategy,
     params: &SimParams,
@@ -745,7 +766,14 @@ fn run_validation(
         let mut per_market = strategy.clone();
         per_market.asset = symbol.clone();
         let req = params.request_for(symbol);
-        match run_backtest(cache_dir, source, &per_market, &req, Some(fetch_complete)) {
+        match run_backtest(
+            cache_dir,
+            bundled_dir,
+            source,
+            &per_market,
+            &req,
+            Some(fetch_complete),
+        ) {
             Ok(parts) => markets.push(crate::validation::MarketCheck {
                 symbol: symbol.clone(),
                 candle_count: parts.candle_count,
@@ -840,6 +868,7 @@ async fn post_backtest(
         req.fee_bps,
         req.slippage_bps,
         req.split,
+        state.bundled_dir.is_some(),
     ) {
         Ok(p) => p,
         Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg).into_response(),
@@ -848,6 +877,7 @@ async fn post_backtest(
     sim.risk = req.risk;
     let source = state.source.clone();
     let cache_dir = state.cache_dir.clone();
+    let bundled_dir = state.bundled_dir.clone();
     let strategy = req.strategy.clone();
     let timeout = limits.backtest_timeout;
     let fetch_complete = Arc::new(AtomicBool::new(false));
@@ -857,6 +887,7 @@ async fn post_backtest(
         tokio::task::spawn_blocking(move || {
             run_backtest(
                 &cache_dir,
+                bundled_dir.as_deref(),
                 source.as_ref(),
                 &strategy,
                 &sim,
@@ -969,6 +1000,7 @@ async fn post_validate(
         req.fee_bps,
         req.slippage_bps,
         req.split,
+        state.bundled_dir.is_some(),
     ) {
         Ok(p) => p,
         Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg).into_response(),
@@ -976,6 +1008,7 @@ async fn post_validate(
 
     let source = state.source.clone();
     let cache_dir = state.cache_dir.clone();
+    let bundled_dir = state.bundled_dir.clone();
     let strategy = req.strategy;
     let timeout = limits.backtest_timeout;
     let fetch_complete = Arc::new(AtomicBool::new(false));
@@ -985,6 +1018,7 @@ async fn post_validate(
         tokio::task::spawn_blocking(move || {
             run_validation(
                 &cache_dir,
+                bundled_dir.as_deref(),
                 source.as_ref(),
                 &strategy,
                 &params,
@@ -1041,6 +1075,7 @@ async fn post_walk_forward(
         req.fee_bps,
         req.slippage_bps,
         None,
+        state.bundled_dir.is_some(),
     ) {
         Ok(params) => params,
         Err(message) => return err_json(StatusCode::BAD_REQUEST, message).into_response(),
@@ -1051,6 +1086,7 @@ async fn post_walk_forward(
 
     let source = state.source.clone();
     let cache_dir = state.cache_dir.clone();
+    let bundled_dir = state.bundled_dir.clone();
     let symbol = req.strategy.asset.clone();
     let interval = req.strategy.timeframe.clone();
     let start = req.start_ms;
@@ -1069,9 +1105,10 @@ async fn post_walk_forward(
         timeout,
         tokio::task::spawn_blocking(move || {
             worker_fetch_complete.store(false, Ordering::Release);
-            let candles = crate::feeds::load_or_fetch(
+            let candles = crate::feeds::load_candles(
                 &cache_dir,
                 source.as_ref(),
+                bundled_dir.as_deref(),
                 &symbol,
                 &interval,
                 start,
@@ -1257,12 +1294,21 @@ async fn load_agent_candles(
 ) -> Result<Vec<crate::types::Candle>, ApiFailure> {
     let source = state.source.clone();
     let cache_dir = state.cache_dir.clone();
+    let bundled_dir = state.bundled_dir.clone();
     let symbol = symbol.to_string();
     let interval = interval.to_string();
     let loaded = tokio::time::timeout(
         timeout,
         tokio::task::spawn_blocking(move || {
-            crate::feeds::load_or_fetch(&cache_dir, source.as_ref(), &symbol, &interval, start, end)
+            crate::feeds::load_candles(
+                &cache_dir,
+                source.as_ref(),
+                bundled_dir.as_deref(),
+                &symbol,
+                &interval,
+                start,
+                end,
+            )
         }),
     )
     .await;
@@ -1625,8 +1671,10 @@ async fn start_agent(
         )
         .into_response();
     }
-    if let Err(e) = check_range_limit(start, end, step) {
-        return err_json(StatusCode::BAD_REQUEST, e.to_string()).into_response();
+    if state.bundled_dir.is_none() {
+        if let Err(e) = check_range_limit(start, end, step) {
+            return err_json(StatusCode::BAD_REQUEST, e.to_string()).into_response();
+        }
     }
     let candles = match load_agent_candles(
         &state,
@@ -2232,6 +2280,7 @@ mod tests {
         AppState {
             source: Arc::new(FakeSource::new()),
             cache_dir: dir,
+            bundled_dir: None,
             db: Arc::new(crate::db::Db::open_in_memory().expect("mem db")),
             admin_token: None,
         }
@@ -2448,6 +2497,160 @@ mod tests {
             assert_ne!(response.status(), StatusCode::FORBIDDEN, "GET {path}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct PanicSource;
+
+    impl crate::feeds::KlineSource for PanicSource {
+        fn fetch(
+            &self,
+            _symbol: &str,
+            _interval: &str,
+            _start_ms: i64,
+            _end_ms: i64,
+            _limit: usize,
+        ) -> Result<Vec<crate::types::Candle>, crate::feeds::FeedError> {
+            panic!("demo mode must not call the market data source");
+        }
+    }
+
+    const BUNDLED_BASE: i64 = 1_700_000_000_000;
+
+    fn bundled_fixture(name: &str) -> (PathBuf, PathBuf) {
+        let root = temp_dir(name);
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("data dir");
+        let candles: Vec<crate::types::Candle> = (0..5)
+            .map(|i| crate::types::Candle {
+                ts: BUNDLED_BASE + i * 3_600_000,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0,
+            })
+            .collect();
+        crate::feeds::write_cache_file(&data.join("BTCUSDT_1h.csv"), &candles)
+            .expect("write bundled");
+        (root, data)
+    }
+
+    fn demo_state(root: &PathBuf, data: &PathBuf) -> AppState {
+        AppState {
+            source: Arc::new(PanicSource),
+            cache_dir: root.join(".cache"),
+            bundled_dir: Some(data.clone()),
+            db: Arc::new(crate::db::Db::open_in_memory().expect("mem db")),
+            admin_token: None,
+        }
+    }
+
+    fn demo_router(state: AppState) -> Router {
+        app_with_limits(
+            state,
+            DEFAULT_ORIGIN,
+            Limits::default().with_demo_mode(true),
+        )
+        .expect("demo router")
+    }
+
+    #[tokio::test]
+    async fn demo_mode_clamps_ranges_to_bundled_candles_without_a_source_call() {
+        let (root, data) = bundled_fixture("demo_clamp");
+        let router = demo_router(demo_state(&root, &data));
+        let last = BUNDLED_BASE + 4 * 3_600_000;
+        let response = router
+            .oneshot(get_req(&format!(
+                "/candles?symbol=BTCUSDT&interval=1h&start={}&end={}",
+                BUNDLED_BASE - 10 * 3_600_000,
+                BUNDLED_BASE + 1_000_000 * 3_600_000
+            )))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["count"], 5);
+        assert_eq!(body["candles"][0]["ts"], BUNDLED_BASE);
+        assert_eq!(body["candles"][4]["ts"], last);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn demo_mode_unsupported_timeframe_returns_400_with_availability() {
+        let (root, data) = bundled_fixture("demo_timeframe");
+        let router = demo_router(demo_state(&root, &data));
+        let response = router
+            .oneshot(get_req(&format!(
+                "/candles?symbol=BTCUSDT&interval=1m&start={BUNDLED_BASE}&end={}",
+                BUNDLED_BASE + 1_000_000 * 3_600_000
+            )))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let message = body_json(response).await["error"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(message.contains("available symbols: BTCUSDT"), "{message}");
+        assert!(message.contains("timeframes: 1h"), "{message}");
+        assert!(message.contains("UTC"), "{message}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn demo_mode_range_without_overlap_returns_400() {
+        let (root, data) = bundled_fixture("demo_overlap");
+        let router = demo_router(demo_state(&root, &data));
+        let start = BUNDLED_BASE + 10 * 3_600_000;
+        let response = router
+            .oneshot(get_req(&format!(
+                "/candles?symbol=BTCUSDT&interval=1h&start={start}&end={}",
+                start + 3_600_000
+            )))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let message = body_json(response).await["error"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(message.contains("does not overlap"), "{message}");
+        assert!(message.contains("available symbols: BTCUSDT"), "{message}");
+        assert!(message.contains("timeframes: 1h"), "{message}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn demo_mode_backtest_never_calls_the_source() {
+        let root = temp_dir("demo_backtest");
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("data dir");
+        let candles: Vec<crate::types::Candle> = (0..300_i64)
+            .map(|i| {
+                let close = 100.0 + 10.0 * (i as f64 * 0.3).sin();
+                crate::types::Candle {
+                    ts: BUNDLED_BASE + i * 3_600_000,
+                    open: close,
+                    high: close + 1.0,
+                    low: close - 1.0,
+                    close,
+                }
+            })
+            .collect();
+        crate::feeds::write_cache_file(&data.join("BTCUSDT_1h.csv"), &candles)
+            .expect("write bundled");
+        let router = demo_router(demo_state(&root, &data));
+        let body = serde_json::json!({
+            "strategy": valid_strategy(),
+            "start_ms": BUNDLED_BASE - 10 * 3_600_000,
+            "end_ms": BUNDLED_BASE + 1_000_000 * 3_600_000,
+        });
+        let response = router
+            .oneshot(json_req("/backtest", &body))
+            .await
+            .expect("response");
+        let status = response.status();
+        assert!(status.is_success(), "status {status}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -3132,6 +3335,7 @@ mod tests {
         let state = AppState {
             source: Arc::new(FailingSource),
             cache_dir: dir.clone(),
+            bundled_dir: None,
             db: Arc::new(crate::db::Db::open_in_memory().expect("mem db")),
             admin_token: None,
         };
@@ -3380,6 +3584,7 @@ mod tests {
                 data: candles.clone(),
             }),
             cache_dir: dir.clone(),
+            bundled_dir: None,
             db: Arc::new(crate::db::Db::open_in_memory().expect("mem db")),
             admin_token: None,
         };
@@ -3436,6 +3641,7 @@ mod tests {
                 data: candles.clone(),
             }),
             cache_dir: dir.clone(),
+            bundled_dir: None,
             db: Arc::new(crate::db::Db::open_in_memory().expect("mem db")),
             admin_token: None,
         };
@@ -3505,6 +3711,7 @@ mod tests {
                 data: candles.clone(),
             }),
             cache_dir: dir.clone(),
+            bundled_dir: None,
             db: Arc::new(crate::db::Db::open_in_memory().expect("mem db")),
             admin_token: None,
         };
@@ -3529,6 +3736,7 @@ mod tests {
             let router = app(AppState {
                 source: state.source.clone(),
                 cache_dir: dir.clone(),
+                bundled_dir: None,
                 db: Arc::new(crate::db::Db::open_in_memory().expect("mem db")),
                 admin_token: None,
             });
@@ -3742,6 +3950,7 @@ mod tests {
                 broken: "ETHUSDT",
             }),
             cache_dir: dir.clone(),
+            bundled_dir: None,
             db: Arc::new(crate::db::Db::open_in_memory().expect("mem db")),
             admin_token: None,
         };
@@ -3805,6 +4014,7 @@ mod tests {
                 data: candles.clone(),
             }),
             cache_dir: dir.clone(),
+            bundled_dir: None,
             db: Arc::new(crate::db::Db::open_in_memory().expect("mem db")),
             admin_token: None,
         };
@@ -4057,6 +4267,7 @@ mod tests {
         let open_state = || AppState {
             source: Arc::new(FakeSource::new()),
             cache_dir: dir.clone(),
+            bundled_dir: None,
             db: Arc::new(crate::db::Db::open(&db_path).expect("file db")),
             admin_token: Some("secret".to_string()),
         };
@@ -4419,6 +4630,7 @@ mod tests {
                 synchronize: synchronize.clone(),
             }),
             cache_dir: dir.clone(),
+            bundled_dir: None,
             db: Arc::new(crate::db::Db::open_in_memory().expect("mem db")),
             admin_token: None,
         };

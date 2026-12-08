@@ -70,10 +70,15 @@ async fn main() {
             }
         }
     }
-    let prewarm = feeds::spawn_prewarm(cfg.cache_dir.clone(), source.clone(), cfg.prewarm.clone());
+    let prewarm = if cfg.demo_mode {
+        feeds::PrewarmState::new(true)
+    } else {
+        feeds::spawn_prewarm(cfg.cache_dir.clone(), source.clone(), cfg.prewarm.clone())
+    };
     let state = AppState {
         source,
         cache_dir: cfg.cache_dir.clone(),
+        bundled_dir: cfg.demo_mode.then(|| cfg.data_dir.clone()),
         db: Arc::new(db),
         admin_token: cfg.admin_token.clone(),
     };

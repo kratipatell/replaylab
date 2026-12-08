@@ -7,6 +7,7 @@ pub struct Config {
     pub host: String,
     pub port: u16,
     pub cache_dir: PathBuf,
+    pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub base_url: Option<String>,
     pub origins: String,
@@ -116,6 +117,7 @@ impl Config {
         let host = get("HOST").unwrap_or_else(|| "127.0.0.1".to_string());
         let port = parse_or(get("PORT"), 8080);
         let cache_dir = PathBuf::from(get("CACHE_DIR").unwrap_or_else(|| ".cache".to_string()));
+        let data_dir = PathBuf::from(get("DATA_DIR").unwrap_or_else(|| "data".to_string()));
         let db_path = get("DB_PATH")
             .map(PathBuf::from)
             .unwrap_or_else(|| cache_dir.join("runs.db"));
@@ -139,6 +141,7 @@ impl Config {
             host,
             port,
             cache_dir,
+            data_dir,
             db_path,
             base_url,
             origins: origins_raw,
@@ -172,6 +175,7 @@ mod tests {
         assert_eq!(cfg.host, "127.0.0.1");
         assert_eq!(cfg.port, 8080);
         assert_eq!(cfg.cache_dir, PathBuf::from(".cache"));
+        assert_eq!(cfg.data_dir, PathBuf::from("data"));
         assert_eq!(cfg.db_path, PathBuf::from(".cache/runs.db"));
         assert_eq!(cfg.base_url, None);
         assert_eq!(cfg.origins, "http://localhost:3000");
@@ -189,6 +193,7 @@ mod tests {
             ("HOST", "0.0.0.0"),
             ("PORT", "9090"),
             ("CACHE_DIR", "/tmp/cache"),
+            ("DATA_DIR", "/tmp/data"),
             ("DB_PATH", "/tmp/runs.sqlite"),
             ("BINANCE_BASE_URL", "https://mirror.example"),
             ("ALLOWED_ORIGINS", "http://a.example, https://b.example"),
@@ -202,6 +207,7 @@ mod tests {
         assert_eq!(cfg.host, "0.0.0.0");
         assert_eq!(cfg.port, 9090);
         assert_eq!(cfg.cache_dir, PathBuf::from("/tmp/cache"));
+        assert_eq!(cfg.data_dir, PathBuf::from("/tmp/data"));
         assert_eq!(cfg.db_path, PathBuf::from("/tmp/runs.sqlite"));
         assert_eq!(cfg.base_url.as_deref(), Some("https://mirror.example"));
         assert_eq!(cfg.origins, "http://a.example, https://b.example");

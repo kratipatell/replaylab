@@ -139,6 +139,8 @@ pub enum FeedError {
     BadDir(String),
     #[error("failed to lock cache writes: {0}")]
     CacheLock(String),
+    #[error("{0}")]
+    Bundled(String),
 }
 
 #[derive(Debug, Default)]
@@ -719,6 +721,144 @@ pub fn load_or_fetch(
         end_ms,
         &BINANCE_BAN,
     )
+}
+
+pub fn load_candles(
+    cache_dir: &Path,
+    source: &dyn KlineSource,
+    bundled_dir: Option<&Path>,
+    symbol: &str,
+    interval: &str,
+    start_ms: i64,
+    end_ms: i64,
+) -> Result<Vec<Candle>, FeedError> {
+    match bundled_dir {
+        Some(dir) => load_bundled(dir, symbol, interval, start_ms, end_ms),
+        None => load_or_fetch(cache_dir, source, symbol, interval, start_ms, end_ms),
+    }
+}
+
+fn load_bundled(
+    dir: &Path,
+    symbol: &str,
+    interval: &str,
+    start_ms: i64,
+    end_ms: i64,
+) -> Result<Vec<Candle>, FeedError> {
+    validate_symbol(symbol)?;
+    interval_ms(interval).ok_or_else(|| FeedError::BadInterval(interval.to_string()))?;
+    let path = dir.join(format!("{symbol}_{interval}.csv"));
+    let candles = if path.exists() {
+        read_cache_file(&path)?
+    } else {
+        return Err(FeedError::Bundled(bundled_available(
+            dir,
+            &format!("no bundled candles for {symbol} {interval}"),
+        )));
+    };
+    let (Some(first), Some(last)) = (candles.first(), candles.last()) else {
+        return Err(FeedError::Bundled(bundled_available(
+            dir,
+            &format!("no bundled candles for {symbol} {interval}"),
+        )));
+    };
+    if end_ms < first.ts || start_ms > last.ts {
+        return Err(FeedError::Bundled(bundled_available(
+            dir,
+            &format!(
+                "{symbol} {interval} covers {} to {}, requested range does not overlap",
+                format_utc(first.ts),
+                format_utc(last.ts)
+            ),
+        )));
+    }
+    let start = start_ms.max(first.ts);
+    let end = end_ms.min(last.ts);
+    Ok(candles
+        .into_iter()
+        .filter(|candle| candle.ts >= start && candle.ts <= end)
+        .collect())
+}
+
+fn bundled_available(dir: &Path, prefix: &str) -> String {
+    let mut symbols = Vec::new();
+    let mut intervals = Vec::new();
+    let mut first: Option<i64> = None;
+    let mut last: Option<i64> = None;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("csv") {
+                continue;
+            }
+            let Some((symbol, interval)) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.rsplit_once('_'))
+            else {
+                continue;
+            };
+            let Ok(candles) = read_cache_file(&path) else {
+                continue;
+            };
+            let (Some(file_first), Some(file_last)) = (candles.first(), candles.last()) else {
+                continue;
+            };
+            if !symbols.iter().any(|known| known == symbol) {
+                symbols.push(symbol.to_string());
+            }
+            if !intervals.iter().any(|known| known == interval) {
+                intervals.push(interval.to_string());
+            }
+            first = Some(first.map_or(file_first.ts, |value| value.min(file_first.ts)));
+            last = Some(last.map_or(file_last.ts, |value| value.max(file_last.ts)));
+        }
+    }
+    symbols.sort();
+    intervals.sort();
+    let span = match (first, last) {
+        (Some(first), Some(last)) => {
+            format!("from {} to {}", format_utc(first), format_utc(last))
+        }
+        _ => "with no candles".to_string(),
+    };
+    format!(
+        "{prefix}; available symbols: {}; timeframes: {}; data {span}",
+        if symbols.is_empty() {
+            "none".to_string()
+        } else {
+            symbols.join(", ")
+        },
+        if intervals.is_empty() {
+            "none".to_string()
+        } else {
+            intervals.join(", ")
+        }
+    )
+}
+
+fn format_utc(ms: i64) -> String {
+    let days = ms.div_euclid(86_400_000);
+    let secs = ms.rem_euclid(86_400_000) / 1_000;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        secs / 3_600,
+        (secs % 3_600) / 60
+    )
+}
+
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + (month <= 2) as i64;
+    (year as i32, month, day)
 }
 
 fn load_or_fetch_with_state(
