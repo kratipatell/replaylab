@@ -2534,11 +2534,11 @@ mod tests {
         (root, data)
     }
 
-    fn demo_state(root: &PathBuf, data: &PathBuf) -> AppState {
+    fn demo_state(root: &std::path::Path, data: &std::path::Path) -> AppState {
         AppState {
             source: Arc::new(PanicSource),
             cache_dir: root.join(".cache"),
-            bundled_dir: Some(data.clone()),
+            bundled_dir: Some(data.to_path_buf()),
             db: Arc::new(crate::db::Db::open_in_memory().expect("mem db")),
             admin_token: None,
         }

@@ -64,7 +64,7 @@ fn run() -> Result<(), String> {
             let current_index = year * 12 + month as i32 - 1;
             // Full months only; the current month is fetched day by day below.
             for index in start_index..current_index {
-                let y = index.div_euclid(12) as i32;
+                let y = index.div_euclid(12);
                 let m = index.rem_euclid(12) as u32 + 1;
                 let (name, url) = monthly_file(symbol, interval, y, m);
                 let path = zip_dir.join(symbol).join(interval).join(&name);
